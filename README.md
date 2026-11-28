@@ -42,6 +42,13 @@ VK_DRIVER_FILES=/home/you/.local/share/directmesh/share/vulkan/icd.d/radeon_icd.
 
 The line is also saved in `~/.local/share/directmesh/vk_driver_files`.
 
+**RDNA 1 (Navi 10/12, e.g. RX 5600 XT/5700/5700 XT):** D3D12 games also need vkd3d-proton to report feature level
+12_2, or they will not use Mesh shaders. Put `VKD3D_FEATURE_LEVEL=12_2` in front of the line:
+
+```
+VKD3D_FEATURE_LEVEL=12_2 VK_DRIVER_FILES=/home/you/.local/share/directmesh/share/vulkan/icd.d/radeon_icd.x86_64.json %command%
+```
+
 **All games at once** (and every other Vulkan program): install with `--global`, then log out and back in:
 
 ```
