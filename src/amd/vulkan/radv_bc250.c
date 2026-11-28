@@ -44,11 +44,42 @@ radv_bc250_mesh_pipeline(const struct radv_cmd_buffer *cmd_buffer)
       ? radv_bc250_shader_object_pipeline(cmd_buffer->state.shader_objs[MESA_SHADER_MESH]) : NULL;
 }
 
+struct bc250_constants;
+struct bc250_idx_task_params;
+static void bc250_idx_create(struct radv_device *device, struct radv_graphics_pipeline *pipeline,
+                             const VkGraphicsPipelineCreateInfo *pCreateInfo, const struct bc250_idx_task_params *task,
+                             const char **declined);
+static void bc250_task_idx_consume(struct radv_cmd_buffer *cmd_buffer, struct radv_graphics_pipeline *pipeline,
+                                   const struct bc250_constants *cc, uint64_t records, uint32_t max_count,
+                                   uint64_t count_va);
+
+#define BC250_IDX_POOL_MAX_BYTES (16ull << 20)
+#define BC250_IDX_POOL_BYTES (16ull << 20)
+
+/* Budget for index-route storage. Each recording that uses the route holds a 16 MiB pool plus its tables and
+ * pages (about 19 MiB for the Task index route), and games keep several recordings pending. On the BC-250 the
+ * storage is GPU-only GTT (bc250_idx_create_storage), not the 512 MiB carve-out, so the budget is 1 GiB, at most
+ * an eighth of GTT. Local-VRAM boards keep 128 MiB of VRAM. It is a limit: storage is allocated only as
+ * recordings use the route. RADV_BC250_IDX_STORAGE_MB overrides it (diagnostic). */
+static uint32_t
+bc250_idx_storage_limit(const struct radv_physical_device *pdev)
+{
+   uint64_t limit = 128ull << 20;
+   if (pdev->info.family == CHIP_GFX1013)
+      limit = CLAMP((uint64_t)pdev->info.gart_size_kb * 1024 / 8, 128ull << 20, 1ull << 30);
+   const int64_t mb = debug_get_num_option("RADV_BC250_IDX_STORAGE_MB", 0);
+   if (mb > 0)
+      limit = MIN2((uint64_t)mb << 20, 2ull << 30);
+   return limit;
+}
+
 void
 radv_bc250_device_env_init(struct radv_device *device, const struct radv_physical_device *pdev)
 {
    struct radv_bc250_device_env *env = &device->bc250_env;
    simple_mtx_init(&device->bc250_idx_spare_mtx, mtx_plain);
+   device->bc250_idx_storage_limit = bc250_idx_storage_limit(pdev);
+   device->bc250_idx_spare_limit = device->bc250_idx_storage_limit / 4;
    env->pipeline_plan = pdev->bc250_native_mesh && !pdev->bc250_native_task &&
       pdev->info.family == CHIP_GFX1013 && debug_get_bool_option("RADV_BC250_PIPELINE_PLAN", false);
    env->gpl_source_link = env->pipeline_plan && debug_get_bool_option("RADV_BC250_GPL_SOURCE_LINK", false);
@@ -58,30 +89,51 @@ radv_bc250_device_env_init(struct radv_device *device, const struct radv_physica
    env->chain_shader_only = debug_get_bool_option("BC250_CHAIN_SHADER_ONLY", false);
    env->chain_arguments_only = debug_get_bool_option("BC250_CHAIN_ARGUMENTS_ONLY", false);
    env->chain_sample_output = debug_get_bool_option("BC250_CHAIN_SAMPLE_OUTPUT", false);
-   env->transient_arena = debug_get_bool_option("BC250_TRANSIENT_ARENA", false);
+   env->transient_arena = radv_dm_bool("BC250_TRANSIENT_ARENA", false);
    env->trace_compile = getenv("BC250_TRACE_COMPILE") != NULL;
    env->trace_regs = getenv("BC250_TRACE_REGS") != NULL;
    env->trace_usage = getenv("BC250_TRACE_USAGE") != NULL;
    env->omit_launch = getenv("BC250_DIAGNOSTIC_OMIT_LAUNCH") != NULL;
-   env->post_mesh_vgt_flush = debug_get_bool_option("BC250_EXPERIMENTAL_POST_MESH_VGT_FLUSH", false);
-   env->skip_inactive_chunks = debug_get_bool_option("BC250_EXPERIMENTAL_SKIP_INACTIVE_CHUNKS", false);
+   env->post_mesh_vgt_flush = radv_dm_bool("BC250_EXPERIMENTAL_POST_MESH_VGT_FLUSH", false);
+   env->skip_inactive_chunks = radv_dm_bool("BC250_EXPERIMENTAL_SKIP_INACTIVE_CHUNKS", false);
    env->no_split_l2_inv = debug_get_bool_option("RADV_BC250_PERF_NO_SPLIT_L2_INV", false);
    env->split_batch_trace = debug_get_bool_option("RADV_BC250_SPLIT_BATCH_TRACE", false);
    env->merge_prep_l2_inv = debug_get_bool_option("RADV_BC250_MESH_MERGE_PREP_L2_INV", false);
+   /* RADV_BC250_MESH_TASK_IDX (on in the DirectMesh preset): Task + Mesh pipelines without a protected Mesh route run the
+    * hybrid producer and the stored index route instead of failing. TASK_IDX_PASSES index passes per
+    * producer chunk (0, the default: 16, the maximum); records beyond them are not drawn. */
+   /* =force (testing): every Task + Mesh pipeline the route admits uses it, so the same shader can be compared
+    * against its Mesh route. */
+   const char *task_idx = radv_dm_option("RADV_BC250_MESH_TASK_IDX");
+   const bool task_idx_force = task_idx && !strcmp(task_idx, "force");
+   env->task_idx = pdev->bc250_hybrid_task && !pdev->bc250_native_task &&
+                   (task_idx_force || radv_dm_bool("RADV_BC250_MESH_TASK_IDX", false));
+   env->task_idx_passes = CLAMP(radv_dm_num("RADV_BC250_MESH_TASK_IDX_PASSES", 0), 0, 16);
+   env->task_idx_force = env->task_idx && task_idx_force;
+   env->task_idx_mesh_only = env->task_idx && radv_dm_bool("RADV_BC250_MESH_TASK_IDX_MESH_ONLY", false);
+   env->idx_trace = getenv("BC250_IDX_TRACE") != NULL;
+   env->idx_debug = getenv("RADV_BC250_IDX_DEBUG") != NULL;
+   env->idx_capture_batch = getenv("BC250_IDX_CAPTURE_BATCH") != NULL;
+   env->idx_setup_batch = radv_dm_bool("RADV_BC250_MESH_IDXPASS_SETUP_BATCH", false);
+   env->idx_batch = debug_get_bool_option("RADV_BC250_MESH_IDXPASS_BATCH", true);
+   env->idx_batch_trim = debug_get_bool_option("RADV_BC250_MESH_IDXPASS_BATCH_TRIM", true);
+   /* RADV_BC250_IDX_POOL_BYTES (debug): a smaller pool exercises the Mesh fallback. */
+   env->idx_pool_bytes = ALIGN_POT(CLAMP(debug_get_num_option("RADV_BC250_IDX_POOL_BYTES", BC250_IDX_POOL_BYTES), 4096,
+                                         BC250_IDX_POOL_MAX_BYTES), 4096);
    env->native_task_direct = debug_get_bool_option("BC250_NATIVE_TASK_DIRECT", false) ||
-                             debug_get_bool_option("RADV_BC250_NATIVE_TASK", false);
+                             radv_dm_bool("RADV_BC250_NATIVE_TASK", false);
    env->native_task_indirect = debug_get_bool_option("BC250_NATIVE_TASK_INDIRECT", false) ||
-                               debug_get_bool_option("RADV_BC250_NATIVE_TASK", false);
-   env->scratch_reuse = pdev->bc250_native_mesh && debug_get_bool_option("RADV_BC250_SCRATCH_REUSE", false);
+                               radv_dm_bool("RADV_BC250_NATIVE_TASK", false);
+   env->scratch_reuse = pdev->bc250_native_mesh && radv_dm_bool("RADV_BC250_SCRATCH_REUSE", false);
    env->split_lean_setup = pdev->bc250_native_mesh && debug_get_bool_option("RADV_BC250_SPLIT_LEAN_SETUP", false);
    env->split_prep_free = pdev->bc250_native_mesh && debug_get_bool_option("RADV_BC250_SPLIT_PREP_FREE", false);
    env->mesh_no_split = pdev->bc250_native_mesh && debug_get_bool_option("RADV_BC250_MESH_NO_SPLIT", false);
    /* Submission-cost switches (GFX1013 only, default off). */
    const bool bc250 = pdev->info.family == CHIP_GFX1013;
-   env->local_bos = bc250 && debug_get_bool_option("RADV_BC250_LOCAL_BOS", false);
+   env->local_bos = bc250 && radv_dm_bool("RADV_BC250_LOCAL_BOS", false);
    env->submit_profile = bc250 && debug_get_bool_option("RADV_BC250_SUBMIT_PROFILE", false);
    device->vk.bc250_submit_profile = env->submit_profile;
-   device->vk.bc250_known_signals = bc250 && debug_get_bool_option("RADV_BC250_SUBMIT_KNOWN_SIGNALS", false);
+   device->vk.bc250_known_signals = bc250 && radv_dm_bool("RADV_BC250_SUBMIT_KNOWN_SIGNALS", false);
    if (env->submit_profile) {
       radv_bc250_ws_prof_enabled = true;
       simple_mtx_init(&device->bc250_prof_mtx, mtx_plain);
@@ -2009,6 +2061,190 @@ bc250_compact_written_elements(nir_function_impl *impl, nir_variable *var)
    return mask;
 }
 
+/* Expansion staging over dead application shared memory: the lowest offset for [size, align) that no access
+ * at or after the alias boundary touches and no earlier placement took. Arrays may start in dead application
+ * bytes and continue past the application region (nothing else is placed there before them). */
+static uint32_t
+bc250_staging_alias_first_fit(const struct radv_bc250_staging_alias *alias, uint32_t (*placed)[2],
+                              unsigned num_placed, uint32_t size, uint32_t align)
+{
+   uint32_t candidates[256 + 129];
+   unsigned n = 0;
+   candidates[n++] = 0;
+   for (unsigned i = 0; i < alias->num_ranges; i++)
+      candidates[n++] = alias->ranges[i][1];
+   for (unsigned i = 0; i < num_placed; i++)
+      candidates[n++] = placed[i][1];
+   uint32_t best = UINT32_MAX;
+   for (unsigned c = 0; c < n; c++) {
+      const uint64_t lo = ALIGN_POT((uint64_t)candidates[c], MAX2(align, 1));
+      if (lo >= best || lo + size > UINT32_MAX || !radv_bc250_staging_alias_free(alias, lo, lo + size))
+         continue;
+      bool clash = false;
+      for (unsigned i = 0; i < num_placed && !clash; i++)
+         clash = lo < placed[i][1] && placed[i][0] < lo + size;
+      if (!clash)
+         best = lo;
+   }
+   return best;
+}
+
+struct bc250_staging_alias_item {
+   nir_variable *var;
+   unsigned size, alignment;
+};
+
+static int
+bc250_staging_alias_larger(const void *a, const void *b)
+{
+   const struct bc250_staging_alias_item *x = a, *y = b;
+   return x->size != y->size ? (x->size < y->size ? 1 : -1) : 0;
+}
+
+/* Place the arrays largest first. Returns the end of the arrays and how many bytes of the application region
+ * they reuse; offsets go to items[i].var->data.driver_location when assign is set. */
+static uint32_t
+bc250_staging_alias_place(const struct radv_bc250_staging_alias *alias, struct bc250_staging_alias_item *items,
+                          unsigned count, unsigned application_size, bool assign, unsigned *reused)
+{
+   qsort(items, count, sizeof(*items), bc250_staging_alias_larger);
+   uint32_t placed[128][2], end = 0;
+   *reused = 0;
+   for (unsigned i = 0; i < count && i < ARRAY_SIZE(placed); i++) {
+      const uint32_t at = bc250_staging_alias_first_fit(alias, placed, i, items[i].size, items[i].alignment);
+      /* assign: the variable's offset (the budget check places sizes only). */
+      if (at == UINT32_MAX)
+         return UINT32_MAX;
+      placed[i][0] = at;
+      placed[i][1] = at + items[i].size;
+      end = MAX2(end, placed[i][1]);
+      if (at < application_size)
+         *reused += MIN2(placed[i][1], application_size) - at;
+      if (assign)
+         items[i].var->data.driver_location = at;
+   }
+   return count <= ARRAY_SIZE(placed) ? end : UINT32_MAX;
+}
+
+/* The budget check of the alias layout: the output staging arrays over dead application bytes, then the
+ * expansion's own variables after both the arrays and the application region. */
+static bool
+bc250_staging_alias_fits(const nir_shader *mesh, const struct radv_bc250_staging_alias *alias,
+                         nir_variable *const *source, unsigned count, unsigned compact_bytes)
+{
+   /* Arrays of arrays are laid out per inner element: bc250_staging_alias_layout splits them (their inner level
+    * is indexed by constants once copies are lowered). */
+   struct bc250_staging_alias_item items[128];
+   unsigned n = 0;
+   for (unsigned i = 0; i < count; i++) {
+      const struct glsl_type *type = source[i]->type, *element = glsl_get_array_element(type);
+      unsigned pieces = 1;
+      if (glsl_type_is_array(element)) {
+         pieces = glsl_get_length(element);
+         type = glsl_array_type(glsl_get_array_element(element), glsl_get_length(type), 0);
+      }
+      for (unsigned k = 0; k < pieces; k++) {
+         if (n == ARRAY_SIZE(items))
+            return false;
+         items[n].var = NULL;
+         glsl_get_explicit_type_for_size_align(type, bc250_shared_type, &items[n].size, &items[n].alignment);
+         n++;
+      }
+   }
+   unsigned reused;
+   const uint32_t arrays = bc250_staging_alias_place(alias, items, n, mesh->info.shared_size, false, &reused);
+   const uint64_t end = arrays == UINT32_MAX ? UINT64_MAX :
+      (uint64_t)ALIGN_POT(MAX2(arrays, mesh->info.shared_size), 16) + 4 + compact_bytes;
+   const bool fits = end <= 28 * 1024 && reused;
+   if (getenv("BC250_TRACE_STAGING")) {
+      fprintf(stderr, "BC250 MESH STAGING ALIAS: boundary=%s reserved:", alias->boundary_instr ? "instruction" :
+              alias->boundary->type == nir_cf_node_block ? "block" :
+              alias->boundary->type == nir_cf_node_if ? "if" : "loop");
+      for (unsigned i = 0; i < alias->num_ranges; i++)
+         fprintf(stderr, " [%u,%u)", alias->ranges[i][0], alias->ranges[i][1]);
+      fprintf(stderr, "\n");
+   }
+   if (getenv("BC250_TRACE_COMPILE"))
+      fprintf(stderr, "BC250 MESH STAGING ALIAS: %s reused_bytes=%u end=%llu application=%u\n",
+              fits ? "candidate" : "refused", reused, (unsigned long long)end, mesh->info.shared_size);
+   return fits;
+}
+
+/* Lay out the staging arrays over dead application bytes (the alias analysis), the expansion's own variables
+ * after them, and put a workgroup barrier before the boundary, so every invocation is done with those bytes
+ * before any output staging store. */
+static void
+bc250_staging_alias_layout(nir_shader *mesh, const struct radv_bc250_staging_alias *alias, unsigned application_size)
+{
+   /* Only variables that no code before the boundary touches may reuse dead application bytes (the
+    * expansion's primitive count, for example, is stored where SetMeshOutputs was). */
+   struct set *aliasable = _mesa_pointer_set_create(NULL), *early = _mesa_pointer_set_create(NULL);
+   nir_function_impl *impl = nir_shader_get_entrypoint(mesh);
+   foreach_list_typed (nir_cf_node, node, node, &impl->body) {
+      const bool last = node == alias->boundary;
+      if (last && !alias->boundary_instr)
+         break;
+      nir_foreach_block_in_cf_node(block, node) {
+         nir_foreach_instr(instr, block) {
+            if (instr == alias->boundary_instr)
+               break;
+            if (instr->type == nir_instr_type_deref && nir_instr_as_deref(instr)->deref_type == nir_deref_type_var)
+               _mesa_set_add(early, nir_instr_as_deref(instr)->var);
+         }
+      }
+      if (last)
+         break;
+   }
+   nir_foreach_variable_with_modes(var, mesh, nir_var_mem_shared) {
+      if (!_mesa_set_search(early, var))
+         _mesa_set_add(aliasable, var);
+   }
+   _mesa_set_destroy(early, NULL);
+   struct bc250_staging_alias_item items[128];
+   unsigned count = 0;
+   nir_foreach_variable_with_modes(var, mesh, nir_var_mem_shared) {
+      if (_mesa_set_search(aliasable, var) && count < ARRAY_SIZE(items)) {
+         items[count].var = var;
+         items[count].size = glsl_get_explicit_size(var->type, false);
+         items[count].alignment = MAX2(glsl_get_explicit_alignment(var->type), 4);
+         count++;
+      }
+   }
+   unsigned reused;
+   const uint32_t arrays = bc250_staging_alias_place(alias, items, count, application_size, true, &reused);
+   assert(arrays != UINT32_MAX);
+   uint32_t end = ALIGN_POT(MAX2(arrays, application_size), 16);
+   nir_foreach_variable_with_modes(var, mesh, nir_var_mem_shared) {
+      if (_mesa_set_search(aliasable, var))
+         continue;
+      const unsigned alignment = MAX2(glsl_get_explicit_alignment(var->type), 4);
+      var->data.driver_location = ALIGN_POT(end, alignment);
+      end = var->data.driver_location + glsl_get_explicit_size(var->type, false);
+   }
+   mesh->info.shared_size = end;
+   nir_builder b = nir_builder_at(alias->boundary_instr ? nir_before_instr(alias->boundary_instr)
+                                                        : nir_before_cf_node(alias->boundary));
+   nir_barrier(&b, .execution_scope = SCOPE_WORKGROUP, .memory_scope = SCOPE_WORKGROUP,
+               .memory_semantics = NIR_MEMORY_ACQ_REL, .memory_modes = nir_var_mem_shared);
+   _mesa_set_destroy(aliasable, NULL);
+   if (getenv("BC250_TRACE_COMPILE"))
+      fprintf(stderr, "BC250 MESH STAGING ALIAS: applied reused_bytes=%u shared_size=%u application=%u\n", reused,
+              mesh->info.shared_size, application_size);
+}
+
+static unsigned
+radv_bc250_staging_limit(void)
+{
+   static int limit = -1;
+   if (limit < 0) {
+      const int64_t asked = radv_dm_num("RADV_BC250_STAGING_LIMIT", 28 * 1024);
+      limit = asked >= 28 * 1024 && asked <= 30 * 1024 - 256 ? (int)asked : 28 * 1024;
+      if (getenv("BC250_TRACE_COMPILE"))
+         fprintf(stderr, "BC250 MESH STAGING LIMIT: %d bytes\n", limit);
+   }
+   return limit;
+}
+
 bool
 radv_bc250_expand_primitive_attributes(nir_shader *mesh, nir_shader *fs, bool compact_policy,
                                        bool reclaim_dead_shared, unsigned direct_read, bool *over_budget,
@@ -2094,6 +2330,7 @@ radv_bc250_expand_primitive_attributes(nir_shader *mesh, nir_shader *fs, bool co
    nir_variable *source[128], *output[128], *indices = NULL, *new_indices = NULL;
    unsigned count = 0;
    unsigned staging_bytes = ALIGN_POT(mesh->info.shared_size, 16) + 4;
+   bool over = false;
    if (compact)
       staging_bytes += (logical_vertices + expanded + 1) * 4;
    nir_foreach_shader_out_variable(var, mesh) {
@@ -2118,18 +2355,38 @@ radv_bc250_expand_primitive_attributes(nir_shader *mesh, nir_shader *fs, bool co
        * LDS window, moving its own output storage to the Mesh scratch ring
        * only when it runs out. That ring is not validated on GFX1013, so
        * radv_graphics_shaders_compile refuses expanded shaders that need it.
-       * Hellblade 2's Nanite shaders stage 18.9 KiB (26.5 KiB total LDS). */
-      if (staging_bytes > 28 * 1024) {
-         if (over_budget)
-            *over_budget = true;
-         return false;
-      }
+       * Hellblade 2's Nanite shaders stage 18.9 KiB (26.5 KiB total LDS).
+       *
+       * For an expanded shader the lowering keeps almost nothing of its own
+       * in LDS (about 128 bytes on top of the staging), so a shader that
+       * stages a little over 28 KiB still fits the window without the ring.
+       * RADV_BC250_STAGING_LIMIT raises the limit for testing. It is held
+       * 256 bytes under the 30 KiB the lowering has when indices or the cull
+       * flag cross invocations, so that it never has to reach for the ring. */
+      if (staging_bytes > radv_bc250_staging_limit())
+         over = true;
       source[count++] = var;
       if (var->data.location == VARYING_SLOT_PRIMITIVE_INDICES)
          indices = var;
    }
    if (!indices)
       return false;
+   /* Over the 28 KiB staging budget: the output staging arrays may still fit over application shared memory
+    * that is dead before the first output store (bc250_staging_alias_layout). Shaders within the budget keep
+    * their exact layout. */
+   struct radv_bc250_staging_alias *alias = NULL;
+   if (over) {
+      alias = calloc(1, sizeof(*alias));
+      if (!alias || !radv_bc250_staging_alias_analyze(mesh, alias) ||
+          !bc250_staging_alias_fits(mesh, alias, source, count, compact ? (logical_vertices + expanded + 1) * 4 : 0)) {
+         free(alias);
+         if (over_budget)
+            *over_budget = true;
+         return false;
+      }
+      /* The application's variables are lowered already; their declarations would be laid out again. */
+      NIR_PASS(_, mesh, nir_remove_dead_variables, nir_var_mem_shared, NULL);
+   }
 
    /* Compact arrays (ClipDistance/CullDistance): the elements the application writes. */
    nir_function_impl *entry = nir_shader_get_entrypoint(mesh);
@@ -2351,7 +2608,16 @@ radv_bc250_expand_primitive_attributes(nir_shader *mesh, nir_shader *fs, bool co
       };
       NIR_PASS(_, mesh, nir_remove_dead_variables, nir_var_mem_shared, &remove);
    }
+   const unsigned shared_before_layout = mesh->info.shared_size;
+   /* Alias layout: per-element staging arrays pack into the dead bytes (bc250_staging_alias_fits). */
+   if (alias)
+      NIR_PASS(_, mesh, nir_split_array_vars, nir_var_mem_shared);
    NIR_PASS(_, mesh, nir_lower_vars_to_explicit_types, nir_var_mem_shared, bc250_shared_type);
+   if (alias) {
+      bc250_staging_alias_layout(mesh, alias, shared_before_layout);
+      free(alias);
+      alias = NULL;
+   }
    if (getenv("BC250_TRACE_STAGING")) {
       /* The LDS staging layout: name@offset+bytes of every shared variable. */
       fprintf(stderr, "BC250 MESH STAGING:");
@@ -2631,7 +2897,7 @@ radv_bc250_mesh_safe_owned(nir_shader **mesh_ptr, nir_shader **fs_ptr, bool corn
    nir_shader *original = *mesh_ptr, *fragment = *fs_ptr;
    /* RADV_BC250_MESH_SAFE_SPLIT_PIECES: no fragment shader (rasterizer discard) exports against an
     * empty fragment shader (no varyings read, positions only); none is returned to the caller. */
-   const bool empty_fs = !fragment && original && debug_get_bool_option("RADV_BC250_MESH_SAFE_SPLIT_PIECES", false);
+   const bool empty_fs = !fragment && original && radv_dm_bool("RADV_BC250_MESH_SAFE_SPLIT_PIECES", false);
    if (empty_fs) {
       fragment = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, original->options, "bc250_empty_fs").shader;
       ralloc_steal(original, fragment);
@@ -2703,7 +2969,7 @@ radv_bc250_mesh_safe_owned(nir_shader **mesh_ptr, nir_shader **fs_ptr, bool corn
    if (bary && mesh->info.mesh.primitive_type == MESA_PRIM_TRIANGLES &&
        !debug_get_bool_option("RADV_BC250_BARY_PRIVATE_ROT0", false) &&
        !radv_bc250_bary_ref_slots(mesh, fs, &raw_slot, &flat_slot) &&
-       !(corners && debug_get_bool_option("RADV_BC250_BARY_CORNER_ID", false) &&
+       !(corners && radv_dm_bool("RADV_BC250_BARY_CORNER_ID", false) &&
          radv_bc250_bary_cid_slot(mesh, fs, &cid_slot))) {
       if (getenv("BC250_TRACE_COMPILE"))
          fprintf(stderr, "BC250 MESH SAFE BARY: declined reason=no_two_free_reference_parameters\n");
@@ -3054,7 +3320,7 @@ radv_bc250_split_mesh(nir_shader *mesh, nir_shader *task, nir_shader *fs, bool d
    /* Task pipelines only (real or the internal mesh-only amplification producer): Mesh-only
     * shapes keep their existing direct routes, which the split would otherwise pre-empt. */
    const bool split_any = (task || radv_bc250_split_refused_retry) &&
-                          debug_get_bool_option("RADV_BC250_MESH_SPLIT_ANY", false);
+                          radv_dm_bool("RADV_BC250_MESH_SPLIT_ANY", false);
    const bool topo_ok = contract.primitive_type == MESA_PRIM_TRIANGLES ||
       (split_any && (contract.primitive_type == MESA_PRIM_LINES ||
                      contract.primitive_type == MESA_PRIM_POINTS));
@@ -3131,9 +3397,14 @@ radv_bc250_split_mesh(nir_shader *mesh, nir_shader *task, nir_shader *fs, bool d
     * Every piece re-executes the same deterministic body in its own
     * workgroup, so each piece leaves the same values in its own shared
     * memory: non-atomic shared loads and stores and shared barriers are
-    * replica-safe. Shared atomics are not (a used result depends on the
-    * hardware serialization, which differs between the pieces), nor are
-    * atomic shared loads/stores, which observe an order between waves.
+    * replica-safe. Shared atomics and atomic shared loads/stores are not in
+    * general: their results depend on the hardware serialization, which may
+    * differ between the pieces. They are admitted when there is one piece (the
+    * body runs exactly once, as without the split), or when
+    * radv_bc250_split_shared_atomic_hazard proves that every piece slices the
+    * same primitives (count, slots and per-primitive values independent of the
+    * atomics' completion order; vertex indices and vertex outputs may depend on
+    * it, since each piece exports all of its own vertices).
     * NumWorkGroups is rewritten to the application grid below.
     *
     * An external (buffer, global or image) atomic whose result is unused is
@@ -3150,8 +3421,8 @@ radv_bc250_split_mesh(nir_shader *mesh, nir_shader *task, nir_shader *fs, bool d
     * load that is not non-writeable). Sampled texture reads and UBO loads are
     * read-only bindings.
     */
-   const bool split_stores = debug_get_bool_option("RADV_BC250_MESH_SPLIT_STORES", false);
-   bool external_atomics = false, external_stores = false;
+   const bool split_stores = radv_dm_bool("RADV_BC250_MESH_SPLIT_STORES", false);
+   bool external_atomics = false, external_stores = false, shared_atomics = false;
    const bool reads_external = contract.memory_effects & RADV_BC250_EXTERNAL_READ;
    const bool reads_storage = contract.memory_effects & RADV_BC250_STORAGE_READ;
    nir_foreach_function_impl(impl, mesh) {
@@ -3177,6 +3448,10 @@ radv_bc250_split_mesh(nir_shader *mesh, nir_shader *task, nir_shader *fs, bool d
                external_atomics = true;
                continue;
             }
+            if (in->intrinsic == nir_intrinsic_shared_atomic || in->intrinsic == nir_intrinsic_shared_atomic_swap) {
+               shared_atomics = true;
+               continue;
+            }
             if (strstr(name, "atomic") || strstr(name, "clock") ||
                 strstr(name, "global_invocation_id") ||
                 (strstr(name, "num_workgroups") && in->intrinsic != nir_intrinsic_load_num_workgroups) ||
@@ -3186,7 +3461,7 @@ radv_bc250_split_mesh(nir_shader *mesh, nir_shader *task, nir_shader *fs, bool d
                return bc250_split_reject("volatile access");
             if (in->intrinsic == nir_intrinsic_load_shared || in->intrinsic == nir_intrinsic_store_shared) {
                if (nir_intrinsic_access(in) & ACCESS_ATOMIC)
-                  return bc250_split_reject("atomic shared load/store");
+                  shared_atomics = true;
                continue;
             }
             if (in->intrinsic == nir_intrinsic_store_deref || in->intrinsic == nir_intrinsic_copy_deref) {
@@ -3208,6 +3483,14 @@ radv_bc250_split_mesh(nir_shader *mesh, nir_shader *task, nir_shader *fs, bool d
          }
       }
    }
+   if (shared_atomics && pieces > 1) {
+      const char *hazard = radv_bc250_split_shared_atomic_hazard(mesh);
+      if (hazard)
+         return bc250_split_reject(hazard);
+   }
+   if (shared_atomics && debug_get_bool_option("BC250_TRACE_COMPILE", false))
+      fprintf(stderr, "BC250 split shared atomics admitted: pieces=%u (%s)\n", pieces,
+              pieces == 1 ? "single piece" : "primitive slicing proven independent");
    if (external_atomics && reads_external)
       return bc250_split_reject("external atomic with external memory reads");
    if (external_stores && reads_storage)
@@ -3246,7 +3529,7 @@ radv_bc250_split_mesh(nir_shader *mesh, nir_shader *task, nir_shader *fs, bool d
                   nir_scalar dim = nir_scalar_chase_movs(nir_get_scalar(in->src[0].ssa, c));
                   /* RADV_BC250_MESH_SPLIT_ANY: y/z pass through unchanged (only x is multiplied by
                    * the piece count), so they only need the per-dimension hardware bound. */
-                  if (debug_get_bool_option("RADV_BC250_MESH_SPLIT_ANY", false))
+                  if (radv_dm_bool("RADV_BC250_MESH_SPLIT_ANY", false))
                      launch_ok &= nir_unsigned_upper_bound(task, ranges, dim) <= 65535;
                   else
                      launch_ok &= nir_scalar_is_const(dim) && nir_scalar_as_uint(dim) == 1;
@@ -3448,7 +3731,7 @@ radv_bc250_split_mesh(nir_shader *mesh, nir_shader *task, nir_shader *fs, bool d
    /* RADV_BC250_MESH_NESTED_SLICE (default 0): stores into struct/array members of a primitive
     * (e.g. loc[prim].elements[i] = v) also target the slice, so the full-size per-primitive
     * arrays are never kept in LDS. */
-   const bool nested_slice = debug_get_bool_option("RADV_BC250_MESH_NESTED_SLICE", false);
+   const bool nested_slice = radv_dm_bool("RADV_BC250_MESH_NESTED_SLICE", false);
    nir_foreach_block(block, impl) {
       nir_foreach_instr(instr, block) {
          if (instr->type != nir_instr_type_intrinsic)
@@ -3752,6 +4035,15 @@ struct bc250_task_slot {
  * per record; inactive chunk slots hold zero records, which are no-op
  * dispatches and count-0 draws. */
 #define BC250_INDIRECT_CHUNKS 1024u
+#define BC250_TASK_IDX_MAX_CHUNK 32768u
+
+/* Producer chunk size of a hybrid Task pipeline (0 on pipelines restored from a cached plan, which use the
+ * default). */
+static inline unsigned
+bc250_task_chunk(const struct radv_graphics_pipeline *pipeline)
+{
+   return pipeline->bc250_task_chunk ? pipeline->bc250_task_chunk : BC250_TASK_CHUNK;
+}
 
 static nir_def *
 bc250_pointer(nir_builder *b, unsigned offset)
@@ -3939,9 +4231,12 @@ bc250_lower_application_constants(nir_builder *b, nir_intrinsic_instr *intrin, v
    return true;
 }
 
+/* chunk: producer chunk size (power of two, at most 32768 so one chunk is a single dispatch dimension); the
+ * record is split into BC250_MAX_TASK_TOTAL / chunk slots. */
 static nir_shader *
-bc250_build_indirect_setup(struct radv_device *device)
+bc250_build_indirect_setup_sized(struct radv_device *device, unsigned chunk)
 {
+   const unsigned slots = BC250_MAX_TASK_TOTAL / chunk;
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
       &device->compiler_info.nir_options[MESA_SHADER_COMPUTE], "bc250_indirect_setup");
    b.shader->info.workgroup_size[0] = 64;
@@ -4004,20 +4299,19 @@ bc250_build_indirect_setup(struct radv_device *device)
    {
       nir_def *k = nir_load_var(&b, kvar);
       /* While-loop exit. */
-      nir_push_if(&b, nir_uge(&b, k, nir_imm_int(&b, BC250_INDIRECT_CHUNKS)));
+      nir_push_if(&b, nir_uge(&b, k, nir_imm_int(&b, slots)));
       nir_jump(&b, nir_jump_break);
       nir_pop_if(&b, NULL);
       /* k < BC250_INDIRECT_CHUNKS and CHUNK is a power of two, so the product
        * fits u32 (max (K_MAX-1)*CHUNK < 2^22). */
-      nir_def *base_k = nir_imul_imm(&b, k, BC250_TASK_CHUNK);
+      nir_def *base_k = nir_imul_imm(&b, k, chunk);
       nir_def *active = nir_iand(&b, valid, nir_ult(&b, nir_u2u64(&b, base_k), total));
       /* n_k = min(CHUNK, total - base_k). The subtraction underflows (wraps to
        * a huge u64) when the chunk is inactive; such chunks are stored zero by
        * the outer select, so only the clamped value matters for active ones. */
       nir_def *rem = nir_isub(&b, total, nir_u2u64(&b, base_k));
-      nir_def *le_chunk = nir_ule_imm(&b, rem, BC250_TASK_CHUNK);
-      nir_def *n = nir_u2u32(&b, nir_bcsel(&b, le_chunk, rem,
-                                           nir_u2u64(&b, nir_imm_int(&b, BC250_TASK_CHUNK))));
+      nir_def *le_chunk = nir_ule_imm(&b, rem, chunk);
+      nir_def *n = nir_u2u32(&b, nir_bcsel(&b, le_chunk, rem, nir_u2u64(&b, nir_imm_int(&b, chunk))));
       nir_store_global(&b, nir_bcsel(&b, active, nir_vec4(&b, n, nir_imm_int(&b, 1), nir_imm_int(&b, 1), n),
                                      zero_record),
          nir_iadd(&b, bc250_pointer(&b, 48), nir_u2u64(&b, nir_imul_imm(&b, k, 16))), .align_mul = 16);
@@ -4027,6 +4321,12 @@ bc250_build_indirect_setup(struct radv_device *device)
    nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
    nir_validate_shader(b.shader, "BC250 indirect setup");
    return b.shader;
+}
+
+static nir_shader *
+bc250_build_indirect_setup(struct radv_device *device)
+{
+   return bc250_build_indirect_setup_sized(device, BC250_TASK_CHUNK);
 }
 
 /* One batched argument rewrite replaces synthetic per-group producers for
@@ -4871,7 +5171,7 @@ radv_bc250_prepare_bary_affine(const struct radv_compiler_info *ci, struct radv_
       }
       /* RADV_BC250_MESH_SAFE_SPLIT_PIECES: never calling SetMeshOutputsEXT also outputs nothing
        * (VK_EXT_mesh_shader: the counts are then zero). */
-      if (empty && (count_written || debug_get_bool_option("RADV_BC250_MESH_SAFE_SPLIT_PIECES", false))) {
+      if (empty && (count_written || radv_dm_bool("RADV_BC250_MESH_SAFE_SPLIT_PIECES", false))) {
          original->info.mesh.max_vertices_out = original->info.mesh.max_primitives_out = 1;
          if (!ci->key.bc250_mesh_safe_bary || !ci->key.bc250_mesh_safe_bary_affine) {
             /* Make both counts literally zero: the output is then nothing at all (no vertex, no
@@ -5145,27 +5445,37 @@ bc250_idx_lane_free(nir_def *def, unsigned depth)
  * barriers and subgroup operations included); the vertex shader keeps only the per-vertex work and is checked
  * separately after it is built (bc250_idx_build_vs). */
 static bool
-bc250_idx_eligible(nir_shader *mesh, nir_shader *fs, const char **why)
+bc250_idx_eligible(nir_shader *mesh, nir_shader *fs, bool task, const char **why)
 {
    struct radv_bc250_mesh_contract contract;
    radv_bc250_mesh_contract_init(mesh, &contract);
    const unsigned threads = contract.workgroup_invocations;
    *why = NULL;
    if (contract.primitive_type != MESA_PRIM_TRIANGLES) { *why = "not triangles"; return false; }
-   if (contract.workgroup_size[1] != 1 || contract.workgroup_size[2] != 1) { *why = "2D/3D workgroup"; return false; }
-   if (contract.task_payload_size) { *why = "task payload"; return false; }
+   /* The Task index route's pass is a compute shader with the Mesh workgroup's own shape. */
+   if ((contract.workgroup_size[1] != 1 || contract.workgroup_size[2] != 1) && !task) { *why = "2D/3D workgroup"; return false; }
+   /* The Task index route reads the hybrid producer's payload records (radv_bc250_idx_build_task_cs). */
+   if (contract.task_payload_size && !task) { *why = "task payload"; return false; }
+   /* The index pass adds its own shared variables, which nir_assign_shared_var_locations cannot place beside
+    * explicitly laid out (aliasing block) application shared memory. */
+   if (contract.shared_memory_explicit_layout) { *why = "explicit shared memory layout"; return false; }
    if (contract.max_vertices > 256 || contract.max_primitives > 256 || !threads) { *why = "size"; return false; }
    /* Measured: at most 32 vertices the Mesh route is faster (no split, one wave). */
-   if (contract.max_vertices <= 32) { *why = "at most 32 vertices"; return false; }
+   /* The Task index route has no Mesh route to prefer. */
+   if (contract.max_vertices <= 32 && !task) { *why = "at most 32 vertices"; return false; }
    nir_foreach_shader_in_variable(v, fs) {
       if (v->data.per_primitive && v->data.location < VARYING_SLOT_VAR0) { *why = "fragment primitive builtin"; return false; }
    }
-   if (BITSET_TEST(fs->info.system_values_read, SYSTEM_VALUE_PRIMITIVE_ID) ||
-       BITSET_TEST(fs->info.system_values_read, SYSTEM_VALUE_BARYCENTRIC_PERSP_PIXEL) ||
-       fs->info.inputs_read & (VARYING_BIT_PRIMITIVE_ID | VARYING_BIT_LAYER | VARYING_BIT_VIEWPORT)) {
+   /* The Task index route moved PrimitiveID to a primitive attribute (bc250_idx_task_primitive_builtins); Layer,
+    * Viewport and barycentrics come from the vertex pipeline (stored triangles keep the Mesh corner order). */
+   if (!task && (BITSET_TEST(fs->info.system_values_read, SYSTEM_VALUE_PRIMITIVE_ID) ||
+                 BITSET_TEST(fs->info.system_values_read, SYSTEM_VALUE_BARYCENTRIC_PERSP_PIXEL) ||
+                 fs->info.inputs_read & (VARYING_BIT_PRIMITIVE_ID | VARYING_BIT_LAYER | VARYING_BIT_VIEWPORT))) {
       *why = "fragment reads primitive-level data"; return false;
    }
-   const uint64_t primitive_builtins = BITFIELD64_MASK(VARYING_SLOT_VAR0) & ~VARYING_BIT_PRIMITIVE_INDICES;
+   /* The Task index route stages CullPrimitive and makes culled primitives degenerate. */
+   const uint64_t primitive_builtins = BITFIELD64_MASK(VARYING_SLOT_VAR0) & ~VARYING_BIT_PRIMITIVE_INDICES &
+                                       ~(task ? VARYING_BIT_CULL_PRIMITIVE | VARYING_BIT_LAYER | VARYING_BIT_VIEWPORT : 0);
    if (contract.declared_per_primitive_outputs & primitive_builtins) { *why = "primitive builtin output"; return false; }
    if (contract.non_array_output) { *why = "vertex output type"; return false; }
    if (!contract.triangle_index_array) { *why = "no triangle indices"; return false; }
@@ -5181,7 +5491,10 @@ bc250_idx_eligible(nir_shader *mesh, nir_shader *fs, const char **why)
                break;
             case nir_intrinsic_load_deref: {
                nir_variable *var = nir_deref_instr_get_variable(nir_src_as_deref(in->src[0]));
-               if (!var || var->data.mode == nir_var_shader_out) { *why = "reads outputs"; return false; }
+               /* The Task index route reads stored outputs back (not the encoded index array). */
+               const bool readable = task && var && var->data.mode == nir_var_shader_out &&
+                                     var->data.location != VARYING_SLOT_PRIMITIVE_INDICES;
+               if ((!var || var->data.mode == nir_var_shader_out) && !readable) { *why = "reads outputs"; return false; }
                break;
             }
             case nir_intrinsic_store_deref: {
@@ -5189,7 +5502,8 @@ bc250_idx_eligible(nir_shader *mesh, nir_shader *fs, const char **why)
                nir_variable *var = nir_deref_instr_get_variable(d);
                if (!var) { *why = "unknown store"; return false; }
                if (var->data.mode != nir_var_shader_out) {
-                  if (var->data.mode != nir_var_function_temp && var->data.mode != nir_var_mem_shared) {
+                  /* The Task index route runs every workgroup once (in exactly one pass), as the hardware would. */
+                  if (var->data.mode != nir_var_function_temp && var->data.mode != nir_var_mem_shared && !task) {
                      *why = "external memory side effect"; return false;
                   }
                   break;
@@ -5198,23 +5512,31 @@ bc250_idx_eligible(nir_shader *mesh, nir_shader *fs, const char **why)
             }
             default: {
                const char *name = nir_intrinsic_infos[in->intrinsic].name;
-               if (strstr(name, "payload") || strstr(name, "launch") || strstr(name, "view_index") ||
+               if ((strstr(name, "payload") && !(task && in->intrinsic == nir_intrinsic_load_task_payload)) ||
+                   strstr(name, "launch") || (strstr(name, "view_index") && !task) ||
                    strstr(name, "terminate") || strstr(name, "demote")) {
                   *why = name; return false;
                }
                /* Separate compute/vertex executions cannot preserve loads around external writes.
                 * Shared stores and atomics remain workgroup-local in the index pass. */
-               if ((strstr(name, "store") || strstr(name, "atomic")) && !strstr(name, "shared")) {
+               if ((strstr(name, "store") || strstr(name, "atomic")) && !strstr(name, "shared") && !task) {
                   *why = "external memory side effect"; return false;
                }
-               if (!strcmp(name, "load_num_workgroups")) { *why = name; return false; }
+               /* The Task index route takes NumWorkGroups from the record. */
+               if (!strcmp(name, "load_num_workgroups") && !task) { *why = name; return false; }
                break;
             }
             }
          }
       }
    }
-   if (contract.output_store_refusal) { *why = contract.output_store_refusal; return false; }
+   /* Lane ownership matters when the vertex shader replays the Mesh body; the Task index route always stores
+    * outputs at the slots the shader writes. */
+   if (contract.output_store_refusal &&
+       !(task && !strcmp(contract.output_store_refusal, "vertex store not owned by invocation % workgroup size"))) {
+      *why = contract.output_store_refusal;
+      return false;
+   }
    if (contract.allocation_static_sites != 1) {
       radv_bc250_analyze_mesh_allocation(mesh, &contract);
       if (!radv_bc250_mesh_allocation_is_canonical(&contract)) {
@@ -5464,6 +5786,123 @@ bc250_idx_build_vs(struct radv_device *device, const nir_shader *mesh, const cha
    nir_shader_gather_info(vs, impl);
    nir_validate_shader(vs, "BC250 index-pass vertex shader");
    return vs;
+}
+
+/* The private compute producer of a hybrid Task pipeline: the application Task shader lowered to a
+ * compute shader that writes Mesh launch records and payloads, plus the indirect setup shader and
+ * their layout (bc250_task_pipeline, bc250_setup_pipeline, bc250_task_layout). Also used by the
+ * Task index route (radv_bc250_task_idx_pipeline_create), which has no Mesh pipeline. */
+static VkResult
+bc250_create_task_producer(struct radv_device *device, struct radv_graphics_pipeline *pipeline, const nir_shader *task,
+                           const struct radv_pipeline_layout *layout, bool synthetic_task, unsigned chunk)
+{
+   pipeline->bc250_task_chunk = chunk;
+   nir_shader *producer = nir_shader_clone(NULL, task);
+   nir_lower_task_shader_options lower = {
+      .payload_to_shared_for_atomics = true,
+      .payload_to_shared_for_small_types = true,
+   };
+   NIR_PASS(_, producer, nir_lower_task_shader, lower);
+   nir_validate_shader(producer, "BC250 TASK normalized");
+   if (producer->info.shared_size > 65536) {
+      if (getenv("BC250_TRACE_COMPILE"))
+         fprintf(stderr, "BC250 hybrid task refused: producer shared %u over 64 KiB\n", producer->info.shared_size);
+      ralloc_free(producer);
+      return VK_ERROR_FEATURE_NOT_PRESENT;
+   }
+   bool is_producer = true;
+   NIR_PASS(_, producer, nir_shader_intrinsics_pass, bc250_lower_intrinsic,
+            nir_metadata_none, &is_producer);
+   NIR_PASS(_, producer, nir_remove_dead_variables, nir_var_mem_task_payload, NULL);
+   /* Count API invocations, not workgroups. Exactly one
+    * GDS atomic per workgroup (guarded to a single thread); the counter word is
+    * snapshotted into the query result slots by radv_begin/end_pipeline_stat_query. */
+   {
+      nir_function_impl *producer_impl = nir_shader_get_entrypoint(producer);
+      nir_builder pb = nir_builder_create(producer_impl);
+      pb.cursor = nir_before_cf_list(&producer_impl->body);
+      nir_def *lid = nir_load_local_invocation_index(&pb);
+      /* Zero this workgroup's mesh record slot before any application code.
+       * Task shaders may call EmitMeshTasksEXT conditionally (culling); the
+       * chunk's mesh draw consumes every slot up to the dispatch size, so
+       * non-emitting workgroups must leave a zero (no-op) record instead of
+       * stale data from an earlier chunk or indirect record reusing scratch. */
+      {
+         nir_def *slot_addr = nir_iadd(&pb, bc250_pointer(&pb, 0),
+                                       nir_u2u64(&pb, nir_imul_imm(&pb, bc250_task_index(&pb), 12)));
+         nir_push_if(&pb, nir_ieq_imm(&pb, lid, 0));
+         nir_store_global(&pb, nir_imm_ivec3(&pb, 0, 0, 0), slot_addr, .write_mask = 7, .align_mul = 4);
+         nir_pop_if(&pb, NULL);
+      }
+      nir_if *if_lid0 = nir_push_if(&pb, nir_i2b(&pb, nir_ieq(&pb, lid, nir_imm_int(&pb, 0))));
+      {
+         const unsigned api_invocations = producer->info.workgroup_size[0] *
+                                          producer->info.workgroup_size[1] *
+                                          producer->info.workgroup_size[2];
+         /* Internal producers are not application TASK invocations. */
+         if (!synthetic_task)
+            nir_gds_atomic_add_amd(&pb, 32, nir_imm_int(&pb, api_invocations),
+                                   nir_imm_int(&pb, RADV_SHADER_QUERY_TS_INVOCATION_OFFSET),
+                                   nir_imm_int(&pb, 0x100));
+      }
+      nir_pop_if(&pb, if_lid0);
+   }
+   producer->info.stage = MESA_SHADER_COMPUTE;
+   producer->info.task_payload_size = 0;
+   producer->info.name = ralloc_strdup(producer, "bc250_hybrid_task_producer");
+   nir_shader_gather_info(producer, nir_shader_get_entrypoint(producer));
+   nir_validate_shader(producer, "BC250 COMPUTE producer before serialization");
+
+   VkPushConstantRange range = {
+      .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+      .size = sizeof(struct bc250_constants),
+   };
+   VkDescriptorSetLayout sets[MAX_SETS];
+   for (unsigned i = 0; i < layout->num_sets; i++)
+      sets[i] = radv_descriptor_set_layout_to_handle(layout->set[i].layout);
+   VkPipelineLayoutCreateInfo layout_info = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+      .setLayoutCount = layout->num_sets,
+      .pSetLayouts = sets,
+      .pushConstantRangeCount = 1,
+      .pPushConstantRanges = &range,
+   };
+   VkResult result = radv_CreatePipelineLayout(radv_device_to_handle(device), &layout_info, NULL,
+                                              &pipeline->bc250_task_layout);
+   if (result == VK_SUCCESS) {
+      VK_FROM_HANDLE(radv_pipeline_layout, producer_layout, pipeline->bc250_task_layout);
+      if (producer_layout->dynamic_shader_stages & VK_SHADER_STAGE_TASK_BIT_EXT)
+         producer_layout->dynamic_shader_stages |= VK_SHADER_STAGE_COMPUTE_BIT;
+      /* A descriptor buffer graphics pipeline's set layouts are descriptor
+       * buffer layouts: create the private compute pipelines the same way
+       * (the flag does not enter the shader key). */
+      VkPipelineCreateFlags2CreateInfo producer_flags = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO,
+         .flags = pipeline->base.create_flags & VK_PIPELINE_CREATE_2_DESCRIPTOR_BUFFER_BIT_EXT,
+      };
+      VkComputePipelineCreateInfo info = {
+         .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+         .pNext = producer_flags.flags ? &producer_flags : NULL,
+         .stage = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+            .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+            .module = vk_shader_module_handle_from_nir(producer),
+            .pName = "main",
+         },
+         .layout = pipeline->bc250_task_layout,
+      };
+      result = radv_compute_pipeline_create(radv_device_to_handle(device), device->meta_state.cache,
+                                            &info, NULL, &pipeline->bc250_task_pipeline);
+      if (result == VK_SUCCESS) {
+         nir_shader *setup = bc250_build_indirect_setup_sized(device, chunk);
+         info.stage.module = vk_shader_module_handle_from_nir(setup);
+         result = radv_compute_pipeline_create(radv_device_to_handle(device), device->meta_state.cache,
+                                               &info, NULL, &pipeline->bc250_setup_pipeline);
+         ralloc_free(setup);
+      }
+   }
+   ralloc_free(producer);
+   return result;
 }
 
 VkResult
@@ -5894,123 +6333,21 @@ radv_bc250_prepare_task(struct radv_device *device,
    pipeline->bc250_payload_stride = MAX2(16, align(MAX2(task->info.task_payload_size,
                                                        mesh->info.task_payload_size), 16));
 
-   nir_shader *producer = nir_shader_clone(NULL, task);
-   nir_lower_task_shader_options lower = {
-      .payload_to_shared_for_atomics = true,
-      .payload_to_shared_for_small_types = true,
-   };
-   NIR_PASS(_, producer, nir_lower_task_shader, lower);
-   nir_validate_shader(producer, "BC250 TASK normalized");
-   if (producer->info.shared_size > 65536) {
-      if (getenv("BC250_TRACE_COMPILE"))
-         fprintf(stderr, "BC250 hybrid task refused: producer shared %u over 64 KiB\n", producer->info.shared_size);
-      ralloc_free(producer);
-      return VK_ERROR_FEATURE_NOT_PRESENT;
-   }
-   bool is_producer = true;
-   NIR_PASS(_, producer, nir_shader_intrinsics_pass, bc250_lower_intrinsic,
-            nir_metadata_none, &is_producer);
-   NIR_PASS(_, producer, nir_remove_dead_variables, nir_var_mem_task_payload, NULL);
-   /* Count API invocations, not workgroups. Exactly one
-    * GDS atomic per workgroup (guarded to a single thread); the counter word is
-    * snapshotted into the query result slots by radv_begin/end_pipeline_stat_query. */
-   {
-      nir_function_impl *producer_impl = nir_shader_get_entrypoint(producer);
-      nir_builder pb = nir_builder_create(producer_impl);
-      pb.cursor = nir_before_cf_list(&producer_impl->body);
-      nir_def *lid = nir_load_local_invocation_index(&pb);
-      /* Zero this workgroup's mesh record slot before any application code.
-       * Task shaders may call EmitMeshTasksEXT conditionally (culling); the
-       * chunk's mesh draw consumes every slot up to the dispatch size, so
-       * non-emitting workgroups must leave a zero (no-op) record instead of
-       * stale data from an earlier chunk or indirect record reusing scratch. */
-      {
-         nir_def *slot_addr = nir_iadd(&pb, bc250_pointer(&pb, 0),
-                                       nir_u2u64(&pb, nir_imul_imm(&pb, bc250_task_index(&pb), 12)));
-         nir_push_if(&pb, nir_ieq_imm(&pb, lid, 0));
-         nir_store_global(&pb, nir_imm_ivec3(&pb, 0, 0, 0), slot_addr, .write_mask = 7, .align_mul = 4);
-         nir_pop_if(&pb, NULL);
-      }
-      nir_if *if_lid0 = nir_push_if(&pb, nir_i2b(&pb, nir_ieq(&pb, lid, nir_imm_int(&pb, 0))));
-      {
-         const unsigned api_invocations = producer->info.workgroup_size[0] *
-                                          producer->info.workgroup_size[1] *
-                                          producer->info.workgroup_size[2];
-         /* Internal producers are not application TASK invocations. */
-         if (!synthetic_task)
-            nir_gds_atomic_add_amd(&pb, 32, nir_imm_int(&pb, api_invocations),
-                                   nir_imm_int(&pb, RADV_SHADER_QUERY_TS_INVOCATION_OFFSET),
-                                   nir_imm_int(&pb, 0x100));
-      }
-      nir_pop_if(&pb, if_lid0);
-   }
-   producer->info.stage = MESA_SHADER_COMPUTE;
-   producer->info.task_payload_size = 0;
-   producer->info.name = ralloc_strdup(producer, "bc250_hybrid_task_producer");
-   nir_shader_gather_info(producer, nir_shader_get_entrypoint(producer));
-   nir_validate_shader(producer, "BC250 COMPUTE producer before serialization");
+   VkResult result = bc250_create_task_producer(device, pipeline, task, &gfx_state->layout, synthetic_task,
+                                                BC250_TASK_CHUNK);
+   if (result != VK_SUCCESS)
+      return result;
 
    /* Application DrawID was lowered before inserting the private DrawID used
     * to index per-task payload records.
     */
-   is_producer = false;
+   bool is_producer = false;
    NIR_PASS(_, mesh, nir_shader_intrinsics_pass, bc250_lower_intrinsic,
             nir_metadata_none, &is_producer);
    mesh->info.task_payload_size = 0;
    nir_shader_gather_info(mesh, nir_shader_get_entrypoint(mesh));
    nir_validate_shader(mesh, "BC250 native MESH payload lowering");
 
-   VkPushConstantRange range = {
-      .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
-      .size = sizeof(struct bc250_constants),
-   };
-   VkDescriptorSetLayout sets[MAX_SETS];
-   for (unsigned i = 0; i < gfx_state->layout.num_sets; i++)
-      sets[i] = radv_descriptor_set_layout_to_handle(gfx_state->layout.set[i].layout);
-   VkPipelineLayoutCreateInfo layout_info = {
-      .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
-      .setLayoutCount = gfx_state->layout.num_sets,
-      .pSetLayouts = sets,
-      .pushConstantRangeCount = 1,
-      .pPushConstantRanges = &range,
-   };
-   VkResult result = radv_CreatePipelineLayout(radv_device_to_handle(device), &layout_info, NULL,
-                                              &pipeline->bc250_task_layout);
-   if (result == VK_SUCCESS) {
-      VK_FROM_HANDLE(radv_pipeline_layout, producer_layout, pipeline->bc250_task_layout);
-      if (producer_layout->dynamic_shader_stages & VK_SHADER_STAGE_TASK_BIT_EXT)
-         producer_layout->dynamic_shader_stages |= VK_SHADER_STAGE_COMPUTE_BIT;
-      /* A descriptor buffer graphics pipeline's set layouts are descriptor
-       * buffer layouts: create the private compute pipelines the same way
-       * (the flag does not enter the shader key). */
-      VkPipelineCreateFlags2CreateInfo producer_flags = {
-         .sType = VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO,
-         .flags = pipeline->base.create_flags & VK_PIPELINE_CREATE_2_DESCRIPTOR_BUFFER_BIT_EXT,
-      };
-      VkComputePipelineCreateInfo info = {
-         .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
-         .pNext = producer_flags.flags ? &producer_flags : NULL,
-         .stage = {
-            .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-            .stage = VK_SHADER_STAGE_COMPUTE_BIT,
-            .module = vk_shader_module_handle_from_nir(producer),
-            .pName = "main",
-         },
-         .layout = pipeline->bc250_task_layout,
-      };
-      result = radv_compute_pipeline_create(radv_device_to_handle(device), device->meta_state.cache,
-                                            &info, NULL, &pipeline->bc250_task_pipeline);
-      if (result == VK_SUCCESS) {
-         nir_shader *setup = bc250_build_indirect_setup(device);
-         info.stage.module = vk_shader_module_handle_from_nir(setup);
-         result = radv_compute_pipeline_create(radv_device_to_handle(device), device->meta_state.cache,
-                                               &info, NULL, &pipeline->bc250_setup_pipeline);
-         ralloc_free(setup);
-      }
-   }
-   ralloc_free(producer);
-   if (result != VK_SUCCESS)
-      return result;
 
    /* Only the private compute pipeline owns executable producer code. The
     * graphics pipeline must never bind TASK or request native task rings.
@@ -6202,6 +6539,10 @@ bc250_emit_chunk(struct radv_cmd_buffer *cmd_buffer, struct radv_graphics_pipeli
       radv_emit_cache_flush(cmd_buffer);
       ac_emit_cp_pfp_sync_me(cmd_buffer->cs->b, false);
    }
+   if (pipeline->bc250_task_idx) {
+      bc250_task_idx_consume(cmd_buffer, pipeline, &cc, address, n, 0);
+      return;
+   }
    uint8_t saved[sizeof(cc)];
    memcpy(saved, cmd_buffer->push_constants, sizeof(saved));
    memcpy(cmd_buffer->push_constants, &cc, sizeof(cc));
@@ -6227,8 +6568,9 @@ bc250_emit_chunks(struct radv_cmd_buffer *cmd_buffer, struct radv_graphics_pipel
                   const struct bc250_constants *constants, uint64_t address,
                   uint32_t full_x, uint32_t full_y, uint32_t full_z, uint64_t total)
 {
-   for (uint64_t base = 0; base < total; base += BC250_TASK_CHUNK) {
-      uint32_t n = (uint32_t)MIN2(total - base, (uint64_t)BC250_TASK_CHUNK);
+   const unsigned chunk = bc250_task_chunk(pipeline);
+   for (uint64_t base = 0; base < total; base += chunk) {
+      uint32_t n = (uint32_t)MIN2(total - base, (uint64_t)chunk);
       bc250_emit_chunk(cmd_buffer, pipeline, constants, address, base, n);
    }
 }
@@ -6269,7 +6611,7 @@ bc250_emit_indirect_chunk(struct radv_cmd_buffer *cmd_buffer, struct radv_graphi
 
    uint64_t sub_record = constants->compute_args + (uint64_t)k * 16;
    struct bc250_constants cc = *constants;
-   cc.chunk_base = (uint32_t)((uint64_t)k * BC250_TASK_CHUNK);
+   cc.chunk_base = (uint32_t)((uint64_t)k * bc250_task_chunk(pipeline));
 
    radv_meta_begin(cmd_buffer);
    radv_meta_bind_compute_pipeline(cmd_buffer, pipeline->bc250_task_pipeline);
@@ -6287,22 +6629,28 @@ bc250_emit_indirect_chunk(struct radv_cmd_buffer *cmd_buffer, struct radv_graphi
       radv_emit_cache_flush(cmd_buffer);
       ac_emit_cp_pfp_sync_me(cmd_buffer->cs->b, false);
    }
-   uint8_t saved[sizeof(cc)];
-   memcpy(saved, cmd_buffer->push_constants, sizeof(saved));
-   memcpy(cmd_buffer->push_constants, &cc, sizeof(cc));
-   cmd_buffer->push_constant_stages |= pipeline->active_stages;
-   bc250_chain_consume(cmd_buffer, address, sub_record + 12, cc.payload, BC250_TASK_CHUNK, 12, k);
-   VkDrawIndirectCount2InfoKHR counted = {
-      .sType = VK_STRUCTURE_TYPE_DRAW_INDIRECT_COUNT_2_INFO_KHR,
-      .addressRange = {.address = address, .size = (uint64_t)BC250_TASK_CHUNK * 12, .stride = 12},
-      .countAddressRange = {.address = sub_record + 12, .size = 4},
-      .maxDrawCount = BC250_TASK_CHUNK,
-   };
-   cmd_buffer->bc250_inside_mesh_draw = true;
-   radv_CmdDrawMeshTasksIndirectCount2EXT(radv_cmd_buffer_to_handle(cmd_buffer), &counted);
-   cmd_buffer->bc250_inside_mesh_draw = false;
-   memcpy(cmd_buffer->push_constants, saved, sizeof(saved));
-   cmd_buffer->push_constant_stages |= pipeline->active_stages;
+   if (pipeline->bc250_task_idx) {
+      cmd_buffer->bc250_task_cond_region = conditional_buf != NULL;
+      bc250_task_idx_consume(cmd_buffer, pipeline, &cc, address, bc250_task_chunk(pipeline), sub_record + 12);
+      cmd_buffer->bc250_task_cond_region = false;
+   } else {
+      uint8_t saved[sizeof(cc)];
+      memcpy(saved, cmd_buffer->push_constants, sizeof(saved));
+      memcpy(cmd_buffer->push_constants, &cc, sizeof(cc));
+      cmd_buffer->push_constant_stages |= pipeline->active_stages;
+      bc250_chain_consume(cmd_buffer, address, sub_record + 12, cc.payload, BC250_TASK_CHUNK, 12, k);
+      VkDrawIndirectCount2InfoKHR counted = {
+         .sType = VK_STRUCTURE_TYPE_DRAW_INDIRECT_COUNT_2_INFO_KHR,
+         .addressRange = {.address = address, .size = (uint64_t)BC250_TASK_CHUNK * 12, .stride = 12},
+         .countAddressRange = {.address = sub_record + 12, .size = 4},
+         .maxDrawCount = BC250_TASK_CHUNK,
+      };
+      cmd_buffer->bc250_inside_mesh_draw = true;
+      radv_CmdDrawMeshTasksIndirectCount2EXT(radv_cmd_buffer_to_handle(cmd_buffer), &counted);
+      cmd_buffer->bc250_inside_mesh_draw = false;
+      memcpy(cmd_buffer->push_constants, saved, sizeof(saved));
+      cmd_buffer->push_constant_stages |= pipeline->active_stages;
+   }
    if (conditional_buf) {
       /* Never allow a conditional region to span IB chains. On unexpected
        * growth, reject recording rather than submitting an invalid region. */
@@ -6547,7 +6895,7 @@ bc250_draw_task(struct radv_cmd_buffer *cmd_buffer, uint32_t x, uint32_t y, uint
          vk_command_buffer_set_error(&cmd_buffer->vk, VK_ERROR_FEATURE_NOT_PRESENT);
          return;
       }
-      if (total > BC250_TASK_CHUNK)
+      if (total > bc250_task_chunk(pipeline))
          chunked = true;
    }
 
@@ -6556,7 +6904,8 @@ bc250_draw_task(struct radv_cmd_buffer *cmd_buffer, uint32_t x, uint32_t y, uint
     * table (BC250_INDIRECT_CHUNKS entries). Reusing it across chunks and
     * indirect records bounds memory by BC250_TASK_CHUNK rather than by the
     * dispatch total or indirect drawCount. */
-   unsigned count = BC250_TASK_CHUNK;
+   unsigned count = bc250_task_chunk(pipeline);
+   const unsigned indirect_slots = BC250_MAX_TASK_TOTAL / bc250_task_chunk(pipeline);
    if (!indirect_va && !chunked)
       count = (unsigned)total;
    unsigned payload_offset = align(count * 12, 256);
@@ -6581,7 +6930,7 @@ bc250_draw_task(struct radv_cmd_buffer *cmd_buffer, uint32_t x, uint32_t y, uint
     * the setup shader's sub-record table after it. */
    unsigned slots_base = app_offset + MAX_PUSH_CONSTANTS_SIZE;
    unsigned bytes = slots_base + (unsigned)sizeof(struct bc250_task_slot) +
-      (indirect_va ? BC250_INDIRECT_CHUNKS * 16u : 0);
+      (indirect_va ? indirect_slots * 16u : 0);
    uint64_t address = shared_address ? *shared_address : 0;
    void *mapped = NULL;
    if (!address) {
@@ -6647,7 +6996,8 @@ bc250_draw_task(struct radv_cmd_buffer *cmd_buffer, uint32_t x, uint32_t y, uint
        * 1..1023 (primary command buffers only: an IB2 cannot nest). */
       /* The shared slots need the DrawID from memory (compiler_info.bc250x.task_tail). */
       const bool dgc_tail = cmd_buffer->bc250_dgc_tail_va != 0;
-      if (task_tail && skip_suffix && device->compiler_info.bc250x.task_tail &&
+      /* The Task index route records per-draw tables: never inside a tail recorded once. */
+      if (task_tail && skip_suffix && device->compiler_info.bc250x.task_tail && !pipeline->bc250_task_idx &&
           (dgc_tail || cmd_buffer->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY) && !*task_tail)
          *task_tail = bc250_record_task_tail(cmd_buffer, pipeline, &constants, address, dgc_tail);
       if (task_tail && *task_tail && dgc_tail) {
@@ -6692,7 +7042,8 @@ bc250_draw_task(struct radv_cmd_buffer *cmd_buffer, uint32_t x, uint32_t y, uint
                     cs->cdw - conditional_start - 5);
          bc250_invalidate_after_task_tail(cmd_buffer);
       } else {
-         for (unsigned k = 1; k < BC250_INDIRECT_CHUNKS; k++) {
+         /* RADV_BC250_MESH_TASK_IDX pipelines use larger chunks (bc250_task_chunk), so fewer slots. */
+         for (unsigned k = 1; k < indirect_slots; k++) {
             bc250_emit_indirect_chunk(cmd_buffer, pipeline, &constants, address, k, skip_suffix);
             if (vk_command_buffer_has_error(&cmd_buffer->vk))
                return;
@@ -6730,6 +7081,10 @@ bc250_draw_task(struct radv_cmd_buffer *cmd_buffer, uint32_t x, uint32_t y, uint
          radv_emit_cache_flush(cmd_buffer);
          ac_emit_cp_pfp_sync_me(cmd_buffer->cs->b, false);
       }
+      if (pipeline->bc250_task_idx) {
+         bc250_task_idx_consume(cmd_buffer, pipeline, &constants, address, count, 0);
+         goto task_done;
+      }
       uint8_t saved[sizeof(constants)];
       memcpy(saved, cmd_buffer->push_constants, sizeof(saved));
       memcpy(cmd_buffer->push_constants, &constants, sizeof(constants));
@@ -6747,6 +7102,7 @@ bc250_draw_task(struct radv_cmd_buffer *cmd_buffer, uint32_t x, uint32_t y, uint
       cmd_buffer->push_constant_stages |= pipeline->active_stages;
    }
 
+task_done:
    *compute_descriptors = saved_compute_descriptors;
    compute_descriptors->dirty |= compute_descriptors->valid;
    compute_descriptors->dirty_dynamic = true;
@@ -7434,81 +7790,17 @@ bool radv_bc250_directmesh_hybrid;
 void
 radv_bc250_directmesh_env(void)
 {
-   /* Automatic on supported BC-250 / RDNA1 devices; explicit options win. */
+   /* Automatic on supported BC-250 / RDNA1 devices; explicit options win.
+    * Nothing is written to the environment: the preset values are looked up
+    * by radv_dm_option() (radv_directmesh.c), and the device-level NIR cache
+    * is enabled per DirectMesh device in radv_device.c. */
+   if (radv_directmesh_is_active())
+      return;
    const char *on = getenv("RADV_DIRECTMESH");
    if (!radv_directmesh_preset(on, on ? false : radv_directmesh_detect()))
       return;
-   /* Do not inject HYBRID_TASK into the environment: the loader may unload
-    * this DSO between instances while its setenv values survive. Keeping the
-    * default out of getenv preserves explicit-override provenance after reload. */
    radv_bc250_directmesh_hybrid = getenv("RADV_BC250_HYBRID_TASK") == NULL;
-   static const char *const settings[][2] = {
-      /* BC-250 base: Mesh through hybrid Task; split/expansion stays the automatic fallback. */
-      {"RADV_BC250_NATIVE_TASK", "0"},
-      {"BC250_EXPERIMENTAL_COMPUTE_CU_MODE", "false"},
-      {"BC250_BALANCED_SLICES", "true"}, {"BC250_SINGLE_PIECE", "true"}, {"BC250_CACHE_PLAN", "true"},
-      {"BC250_TRANSIENT_ARENA", "true"}, {"BC250_PARALLEL_CULL", "true"}, {"BC250_COMPACT_VERTICES", "false"},
-      /* BC250_EXPERIMENTAL_PRIVATE_GTT is not set: it moved every private allocation out of the VRAM
-       * carveout into snooped GTT (a hang experiment, never shown to help). */
-      {"BC250_OUTPUT_REGIONS", "true"},
-      {"BC250_EXPERIMENTAL_ZEROED_PRIVATE_GTT", "false"}, {"RADV_BC250_MESH_ONCE", "false"},
-      {"BC250_EXPERIMENTAL_DIRECT_SPLIT", "true"}, {"BC250_EXPERIMENTAL_SKIP_INACTIVE_CHUNKS", "true"},
-      {"RADV_BC250_SPLIT_MESH", "true"}, {"RADV_BC250_EXPAND_PRIMITIVES", "true"},
-      {"BC250_EXPERIMENTAL_CULL_COMPACT", "true"}, {"BC250_EXPERIMENTAL_PACK_TRIANGLE_VERTICES", "true"},
-      {"BC250_EXPERIMENTAL_POST_MESH_VGT_FLUSH", "0"}, {"BC250_CAPTURE_RAW_IBS", "false"},
-      {"RADV_BC250_EXPOSE_FAST_BINDING", "1"}, {"RADV_BC250_SUBMIT_KNOWN_SIGNALS", "1"},
-      {"RADV_BC250_LOCAL_BOS", "1"}, {"RADV_BC250_KEEP_IB_KB", "640"},
-      {"RADV_BC250_PERF_PIECE_PRIMS", "64"}, {"RADV_BC250_SCRATCH_REUSE", "1"},
-      {"RADV_BC250_MESH_DIRECT_READ", "full"}, {"RADV_BC250_MESH_AUTOCULL", "1"},
-      {"RADV_BC250_MESH_AUTOCULL_WIDE", "1"},
-      /* Direct Mesh path. */
-      {"RADV_BC250_MESH_SAFE_FAST", "1"}, {"RADV_BC250_MESH_SAFE_PIECES", "1"},
-      {"RADV_BC250_MESH_SAFE_OWNED", "1"}, {"RADV_BC250_MESH_SAFE_LOCAL", "1"},
-      {"RADV_BC250_MESH_SAFE_CHECK", "1"}, {"RADV_BC250_MESH_SAFE_CORNERS", "1"},
-      {"RADV_BC250_MESH_SAFE_AUTOCULL", "1"}, {"RADV_BC250_MESH_SAFE_PARALLEL", "1"},
-      {"RADV_BC250_MESH_SAFE_BARY", "1"}, {"RADV_BC250_BARY_IO16", "1"},
-      {"RADV_BC250_MESH_SAFE_BARY_TINY", "1"}, {"RADV_BC250_MESH_SAFE_BARY_AFFINE", "1"},
-      {"RADV_BC250_MESH_SAFE_BARY_LAST", "1"}, {"RADV_BC250_BARY_CORNER_ID", "1"},
-      {"RADV_BC250_MESH_ALLOW_POS1", "1"}, {"RADV_BC250_MESH_SPLIT_ANY", "1"},
-      {"RADV_BC250_MESH_NESTED_SLICE", "1"}, {"RADV_BC250_MESH_SAFE_SPLIT_PIECES", "1"},
-      {"RADV_BC250_MESH_SAFE_ADAPTIVE", "1"},
-      /* Additional direct routes; an explicit zero still overrides this preset. */
-      {"RADV_BC250_MESH_LDS_PLAN", "1"}, {"RADV_BC250_MESH_LDS_COVER", "1"},
-      {"RADV_BC250_MESH_MERGED_CHECK", "1"}, {"RADV_BC250_MESH_PP_DIRECT", "1"},
-      {"RADV_BC250_MESH_PIECES_65", "1"}, {"RADV_BC250_MESH_IDXPASS", "1"},
-      /* Default selection is driver-side. Numeric values remain diagnostic overrides. */
-      {"RADV_BC250_MESH_IDXPASS_STORE", "auto"},
-      {"RADV_BC250_MESH_IDXPASS_SETUP_BATCH", "1"},
-      /* Never the raw route: a Mesh pipeline without a protected route is refused. */
-      {"RADV_BC250_MESH_FAIL_CLOSED", "1"},
-      /* More shapes admitted to the safe routes (gates PP1, TG1, PX1). */
-      {"RADV_BC250_MESH_DEAD_PAYLOAD", "1"}, {"RADV_BC250_MESH_PIECE_PRIMID", "1"},
-      {"RADV_BC250_MESH_SAFE_PIECES_EXT", "1"}, {"RADV_BC250_TASK_GRID_FOLD", "1"},
-      /* Renumbered referenced vertices after culling instead of private corners (gate CM1). */
-      {"RADV_BC250_MESH_SAFE_COMPACT", "1"},
-      /* Shared vertices on the owned route, private provoking corners (gates PS1, PS2). */
-      {"RADV_BC250_MESH_PP_SHARE", "1"},
-      /* Skip adaptive checks whose result is already known (gate LC1). */
-      {"RADV_BC250_MESH_LEAN_CHECK", "1"},
-      {"RADV_BC250_EXPOSE_MULTIVIEW_MESH", "1"}, {"RADV_BC250_MESH_SPLIT_STORES", "1"},
-      /* Multiview Mesh: the view layer is a per-vertex export (GFX10.1 has no layer in the primitive export), and
-       * Task+Mesh draws run the Task stage once and the Mesh stage once per view. */
-      {"RADV_BC250_MESH_MULTIVIEW_VTX", "1"}, {"RADV_BC250_TASK_MULTIVIEW", "1"},
-      {"RADV_BC250_TASK_TAIL", "1"}, {"RADV_BC250_EXPOSE_DGC", "1"},
-      /* GDDR6-class settings for this APU-reported GPU: wider NGG culling admission, 32B DCC blocks. */
-      {"RADV_BC250_NGGC_WIDE", "1"}, {"RADV_BC250_DCC_32B", "1"},
-   };
-   for (unsigned i = 0; i < ARRAY_SIZE(settings); i++)
-      setenv(settings[i][0], settings[i][1], 0);
-   /* Mesh shaders are exposed through RADV_PERFTEST=mesh on this driver line. */
-   const char *perftest = getenv("RADV_PERFTEST");
-   if (!perftest || !*perftest) {
-      setenv("RADV_PERFTEST", "mesh,nircache", 1);
-   } else if (!strstr(perftest, "mesh")) {
-      char buf[256];
-      snprintf(buf, sizeof(buf), "%s,mesh", perftest);
-      setenv("RADV_PERFTEST", buf, 1);
-   }
+   radv_directmesh_set_active(true);
 }
 
 /* RADV_BC250_MESH_IDXPASS. Built from the application's own create info after the Mesh pipeline
@@ -7516,6 +7808,123 @@ radv_bc250_directmesh_env(void)
 void
 radv_bc250_idx_create(struct radv_device *device, struct radv_graphics_pipeline *pipeline,
                       const VkGraphicsPipelineCreateInfo *pCreateInfo)
+{
+   bc250_idx_create(device, pipeline, pCreateInfo, NULL, NULL);
+}
+
+/* Task index route: per-primitive built-ins the fragment stage reads, in a vertex pipeline.
+ * - PrimitiveID moves to the highest free generic slot as a flat primitive attribute (stored and fetched like
+ *   the others); the fragment shader reads that slot instead (0 when the Mesh shader never writes it).
+ * - Layer and Viewport stay Mesh primitive outputs: the stored vertex shader exports them from the provoking
+ *   vertex, which is where a vertex pipeline takes them from; the fragment inputs are ordinary ones. */
+static void
+bc250_idx_task_primitive_builtins(nir_shader *mesh, nir_shader *frag)
+{
+   uint64_t used = 0;
+   nir_foreach_shader_out_variable (v, mesh)
+      used |= BITFIELD64_BIT(v->data.location);
+   nir_foreach_shader_in_variable (v, frag)
+      used |= BITFIELD64_BIT(v->data.location);
+   unsigned slot = 0;
+   for (unsigned s = VARYING_SLOT_VAR31; s >= VARYING_SLOT_VAR0 && !slot; s--) {
+      if (!(used & BITFIELD64_BIT(s)))
+         slot = s;
+   }
+   nir_variable *written = NULL;
+   nir_foreach_shader_out_variable (v, mesh) {
+      if (v->data.location == VARYING_SLOT_PRIMITIVE_ID && v->data.per_primitive)
+         written = v;
+   }
+   if (written && slot)
+      written->data.location = slot;
+   nir_function_impl *impl = nir_shader_get_entrypoint(frag);
+   nir_variable *input = NULL;
+   nir_foreach_shader_in_variable (v, frag) {
+      if (v->data.location == VARYING_SLOT_PRIMITIVE_ID) {
+         input = v;
+      } else if (v->data.location == VARYING_SLOT_LAYER || v->data.location == VARYING_SLOT_VIEWPORT) {
+         v->data.per_primitive = false;
+         v->data.interpolation = INTERP_MODE_FLAT;
+      }
+   }
+   if (input && written && slot) {
+      input->data.location = slot;
+      input->data.per_primitive = true; /* radv_bc250_pp_direct_fs_inputs makes it flat */
+   }
+   nir_builder b = nir_builder_create(impl);
+   nir_variable *sysval_input = NULL;
+   nir_foreach_block (block, impl) {
+      nir_foreach_instr_safe (instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+         const bool sysval = in->intrinsic == nir_intrinsic_load_primitive_id;
+         const bool unbacked = in->intrinsic == nir_intrinsic_load_deref && input && !(written && slot) &&
+                               nir_deref_instr_get_variable(nir_src_as_deref(in->src[0])) == input;
+         if (!sysval && !unbacked)
+            continue;
+         b.cursor = nir_before_instr(instr);
+         nir_def *value;
+         if (written && slot) {
+            if (!sysval_input) {
+               sysval_input = nir_variable_create(frag, nir_var_shader_in, glsl_uint_type(), "bc250_primitive_id");
+               sysval_input->data.location = slot;
+               sysval_input->data.per_primitive = true;
+               sysval_input->data.interpolation = INTERP_MODE_FLAT;
+            }
+            value = nir_load_var(&b, sysval_input);
+         } else {
+            value = nir_imm_int(&b, 0);
+         }
+         nir_def_rewrite_uses(&in->def, nir_u2uN(&b, value, in->def.bit_size));
+         nir_instr_remove(instr);
+      }
+   }
+   nir_progress(true, impl, nir_metadata_none);
+   NIR_PASS(_, frag, nir_remove_dead_derefs);
+   nir_shader_gather_info(mesh, nir_shader_get_entrypoint(mesh));
+   nir_shader_gather_info(frag, impl);
+}
+
+/* task: NULL for the ordinary index route beside a Mesh route. Otherwise the Task index route
+ * (radv_bc250_task_idx_pipeline_create): the Task stage is accepted, the route is always stored and
+ * indirect, the payload stride is published in pipeline->bc250_payload_stride, and the vertex/fragment
+ * pipeline is created with task->allocator because it is handed to the application. */
+struct bc250_idx_task_params {
+   unsigned task_payload_size;
+   const VkAllocationCallbacks *allocator;
+   /* Mesh-only pipeline behind bc250_idx_mesh_only_task: WorkGroupID and NumWorkGroups come from the payload. */
+   bool mesh_only;
+};
+
+/* Mesh-only pipelines on the Task index route: a built-in Task stage with one invocation per application Mesh
+ * workgroup stores that workgroup's WorkGroupID (payload bytes 0-11) and NumWorkGroups (bytes 16-27) and launches
+ * one Mesh workgroup. The producer emulates the full-dispatch values for both (bc250_lower_intrinsic), so the
+ * Mesh stage sees the application's own values through radv_bc250_idx_lower_mesh_only. */
+#define BC250_IDX_MESH_ONLY_PAYLOAD RADV_BC250_IDX_MESH_ONLY_PAYLOAD
+
+static nir_shader *
+bc250_idx_mesh_only_task(struct radv_device *device)
+{
+   nir_builder tb = nir_builder_init_simple_shader(MESA_SHADER_TASK, &device->compiler_info.nir_options[MESA_SHADER_TASK],
+                                                   "bc250_task_idx_mesh_only");
+   tb.shader->info.workgroup_size[0] = 1;
+   tb.shader->info.workgroup_size[1] = 1;
+   tb.shader->info.workgroup_size[2] = 1;
+   tb.shader->info.task_payload_size = BC250_IDX_MESH_ONLY_PAYLOAD;
+   nir_store_task_payload(&tb, nir_load_workgroup_id(&tb), nir_imm_int(&tb, 0), .write_mask = 7, .align_mul = 16);
+   nir_store_task_payload(&tb, nir_load_num_workgroups(&tb), nir_imm_int(&tb, 16), .write_mask = 7, .align_mul = 16);
+   nir_launch_mesh_workgroups(&tb, nir_imm_ivec3(&tb, 1, 1, 1), .range = BC250_IDX_MESH_ONLY_PAYLOAD);
+   nir_shader_gather_info(tb.shader, nir_shader_get_entrypoint(tb.shader));
+   nir_validate_shader(tb.shader, "BC250 Task index route Mesh-only producer");
+   return tb.shader;
+}
+
+
+static void
+bc250_idx_create(struct radv_device *device, struct radv_graphics_pipeline *pipeline,
+                 const VkGraphicsPipelineCreateInfo *pCreateInfo, const struct bc250_idx_task_params *task,
+                 const char **declined)
 {
    const bool trace = getenv("BC250_TRACE_COMPILE") != NULL;
    if (pipeline->base.create_flags & VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR ||
@@ -7530,14 +7939,16 @@ radv_bc250_idx_create(struct radv_device *device, struct radv_graphics_pipeline 
          ms_info = &pCreateInfo->pStages[i];
       else if (pCreateInfo->pStages[i].stage == VK_SHADER_STAGE_FRAGMENT_BIT)
          fs_info = &pCreateInfo->pStages[i];
-      else
+      else if (!(task && pCreateInfo->pStages[i].stage == VK_SHADER_STAGE_TASK_BIT_EXT))
          return;
    }
    if (!ms_info || !fs_info)
       return;
    /* The index route compiles its shaders for view 0 only. */
    const VkPipelineRenderingCreateInfo *rendering = vk_get_pipeline_rendering_create_info(pCreateInfo);
-   if (rendering && rendering->viewMask) {
+   /* The Task index route runs the pass once per view (bc250_task_idx_consume). */
+   const bool multiview = rendering && rendering->viewMask;
+   if (multiview && !task) {
       if (trace)
          fprintf(stderr, "BC250 MESH IDXPASS: declined (multiview)\n");
       return;
@@ -7550,21 +7961,25 @@ radv_bc250_idx_create(struct radv_device *device, struct radv_graphics_pipeline 
       radv_pipeline_get_shader_key(&device->compiler_info, fs_info, pipeline->base.create_flags, pCreateInfo->pNext);
    radv_pipeline_stage_init(pipeline->base.create_flags, ms_info, layout, &ms_key, &ms);
    radv_pipeline_stage_init(pipeline->base.create_flags, fs_info, layout, &fs_key, &fs);
-   struct radv_spirv_to_nir_options options = {.lower_view_index_to_zero = true};
+   struct radv_spirv_to_nir_options options = {.lower_view_index_to_zero = !multiview};
    nir_shader *mesh = radv_shader_spirv_to_nir_cached(&device->compiler_info, NULL, &ms, &options, false);
    nir_shader *frag = radv_shader_spirv_to_nir_cached(&device->compiler_info, NULL, &fs, &options, false);
    nir_shader *cs = NULL, *vs = NULL;
    unsigned output_bytes = 0;
-   const char *storage = debug_get_option("RADV_BC250_MESH_IDXPASS_STORE", NULL);
-   bool automatic = !storage || !strcmp(storage, "auto");
-   bool stored = automatic || debug_get_bool_option("RADV_BC250_MESH_IDXPASS_STORE", false);
+   const char *storage = radv_dm_option("RADV_BC250_MESH_IDXPASS_STORE");
+   bool automatic = !task && (!storage || !strcmp(storage, "auto"));
+   bool stored = task || automatic || radv_dm_bool("RADV_BC250_MESH_IDXPASS_STORE", false);
    struct radv_bc250_idx_cost cost = {0};
    const char *why = NULL;
    if (mesh) {
       NIR_PASS(_, mesh, nir_split_var_copies);
       NIR_PASS(_, mesh, nir_lower_var_copies);
    }
-   if (!mesh || !frag || !bc250_idx_eligible(mesh, frag, &why)) {
+   if (task && task->mesh_only && mesh)
+      radv_bc250_idx_lower_mesh_only(mesh);
+   if (task && mesh && frag)
+      bc250_idx_task_primitive_builtins(mesh, frag);
+   if (!mesh || !frag || !bc250_idx_eligible(mesh, frag, task != NULL, &why)) {
       if (trace)
          fprintf(stderr, "BC250 MESH IDXPASS: declined (%s)\n", why ? why : "no NIR");
       goto out;
@@ -7586,6 +8001,20 @@ radv_bc250_idx_create(struct radv_device *device, struct radv_graphics_pipeline 
             fprintf(stderr, "BC250 MESH AUTO: Mesh (modeled small outputs)\n");
          goto out;
       }
+   }
+   if (task) {
+      /* CullPrimitive stays in the index pass as shared memory (radv_bc250_idx_build_task_cs): never stored,
+       * never fetched by the vertex shader. */
+      bool staged = false;
+      nir_foreach_shader_out_variable (v, mesh) {
+         if (v->data.location == VARYING_SLOT_CULL_PRIMITIVE) {
+            v->data.mode = nir_var_mem_shared;
+            v->data.per_primitive = false;
+            staged = true;
+         }
+      }
+      if (staged)
+         nir_fixup_deref_modes(mesh);
    }
    if (stored) {
       if (debug_get_bool_option("RADV_BC250_MESH_IDXPASS_PRUNE", true) &&
@@ -7626,8 +8055,20 @@ radv_bc250_idx_create(struct radv_device *device, struct radv_graphics_pipeline 
       }
       radv_bc250_pp_direct_fs_inputs(frag);
    }
-   cs = radv_bc250_idx_build_cs(mesh, false, provoking, output_bytes, bc250_lower_application_constants);
-   if (getenv("BC250_IDX_PRINT")) {
+   unsigned payload_stride = 0;
+   if (task) {
+      if (task->task_payload_size > 16384 || mesh->info.task_payload_size > 16384) {
+         why = "payload over 16 KiB";
+         if (trace)
+            fprintf(stderr, "BC250 MESH IDXPASS: declined (%s)\n", why);
+         goto out;
+      }
+      payload_stride = MAX2(16, align(MAX2(task->task_payload_size, mesh->info.task_payload_size), 16));
+      pipeline->bc250_payload_stride = payload_stride;
+   } else {
+      cs = radv_bc250_idx_build_cs(mesh, false, provoking, output_bytes, bc250_lower_application_constants);
+   }
+   if (getenv("BC250_IDX_PRINT") && cs) {
       nir_print_shader(cs, stderr);
       nir_print_shader(vs, stderr);
    }
@@ -7658,12 +8099,17 @@ radv_bc250_idx_create(struct radv_device *device, struct radv_graphics_pipeline 
       .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .pNext = &subgroup,
          .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = vk_shader_module_handle_from_nir(cs), .pName = "main"},
       .layout = pipeline->bc250_idx_layout};
-   result = radv_compute_pipeline_create(radv_device_to_handle(device), device->meta_state.cache, &ci, NULL,
-                                         &pipeline->bc250_idx_cs);
-   if (result != VK_SUCCESS)
-      goto fail;
+   if (cs) {
+      result = radv_compute_pipeline_create(radv_device_to_handle(device), device->meta_state.cache, &ci, NULL,
+                                            &pipeline->bc250_idx_cs);
+      if (result != VK_SUCCESS)
+         goto fail;
+   }
    {
-      nir_shader *ind = radv_bc250_idx_build_cs(mesh, true, provoking, output_bytes, bc250_lower_application_constants);
+      nir_shader *ind = task ? radv_bc250_idx_build_task_cs(mesh, provoking, output_bytes,
+                                                            bc250_lower_application_constants, payload_stride)
+                             : radv_bc250_idx_build_cs(mesh, true, provoking, output_bytes,
+                                                       bc250_lower_application_constants);
       if (getenv("BC250_IDX_PRINT"))
          nir_print_shader(ind, stderr);
       ci.stage.module = vk_shader_module_handle_from_nir(ind);
@@ -7678,7 +8124,8 @@ radv_bc250_idx_create(struct radv_device *device, struct radv_graphics_pipeline 
       result = radv_CreatePipelineLayout(radv_device_to_handle(device), &sli, NULL, &pipeline->bc250_idx_setup_layout);
       if (result != VK_SUCCESS)
          goto fail;
-      nir_shader *setup = radv_bc250_idx_build_setup(&device->compiler_info.nir_options[MESA_SHADER_COMPUTE], stored);
+      nir_shader *setup = task ? radv_bc250_idx_build_setup_task(&device->compiler_info.nir_options[MESA_SHADER_COMPUTE])
+                               : radv_bc250_idx_build_setup(&device->compiler_info.nir_options[MESA_SHADER_COMPUTE], stored);
       VkComputePipelineCreateInfo sci = {.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
          .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_COMPUTE_BIT,
                    .module = vk_shader_module_handle_from_nir(setup), .pName = "main"},
@@ -7690,7 +8137,7 @@ radv_bc250_idx_create(struct radv_device *device, struct radv_graphics_pipeline 
          goto fail;
       /* Keep the established setup shader byte-identical unless this experiment
        * is explicitly enabled. The extra shader also accepts replay entries. */
-      if (debug_get_bool_option("RADV_BC250_MESH_IDXPASS_SETUP_BATCH", false)) {
+      if (!task && radv_dm_bool("RADV_BC250_MESH_IDXPASS_SETUP_BATCH", false)) {
          setup = radv_bc250_idx_build_setup_batch(&device->compiler_info.nir_options[MESA_SHADER_COMPUTE]);
          sci.stage.module = vk_shader_module_handle_from_nir(setup);
          result = radv_compute_pipeline_create(radv_device_to_handle(device), device->meta_state.cache, &sci, NULL,
@@ -7737,8 +8184,8 @@ radv_bc250_idx_create(struct radv_device *device, struct radv_graphics_pipeline 
    gci.flags &= ~(VK_PIPELINE_CREATE_ALLOW_DERIVATIVES_BIT | VK_PIPELINE_CREATE_DERIVATIVE_BIT);
    gci.basePipelineHandle = VK_NULL_HANDLE;
    gci.basePipelineIndex = -1;
-   result = radv_CreateGraphicsPipelines(radv_device_to_handle(device), VK_NULL_HANDLE, 1, &gci, NULL,
-                                         &pipeline->bc250_idx_gfx);
+   result = radv_CreateGraphicsPipelines(radv_device_to_handle(device), VK_NULL_HANDLE, 1, &gci,
+                                         task ? task->allocator : NULL, &pipeline->bc250_idx_gfx);
    if (result != VK_SUCCESS) {
       pipeline->bc250_idx_gfx = VK_NULL_HANDLE;
       goto fail;
@@ -7758,6 +8205,7 @@ radv_bc250_idx_create(struct radv_device *device, struct radv_graphics_pipeline 
       fprintf(stderr, "BC250 MESH IDXPASS: stored outputs bytes/group=%u\n", output_bytes);
    goto out;
 fail:
+   why = "pipeline creation";
    if (trace)
       fprintf(stderr, "BC250 MESH IDXPASS: declined (pipeline creation %d)\n", result);
    if (pipeline->bc250_idx_cs)
@@ -7776,29 +8224,141 @@ fail:
    pipeline->bc250_idx_setup_batch = VK_NULL_HANDLE;
    pipeline->bc250_idx_layout = pipeline->bc250_idx_setup_layout = VK_NULL_HANDLE;
 out:
+   if (declined)
+      *declined = pipeline->bc250_idx_gfx ? NULL : (why ? why : "no NIR");
    ralloc_free(cs);
    ralloc_free(vs);
    ralloc_free(mesh);
    ralloc_free(frag);
 }
 
+/* RADV_BC250_MESH_TASK_IDX: a Task + Mesh pipeline whose Mesh stage has no protected route (for example
+ * application shared memory plus staged outputs over the expansion's 28 KiB NGG window) runs the Task
+ * stage as the hybrid producer and every Mesh workgroup as a stored index pass. The index pass is a
+ * compute shader: it has the full LDS, runs the Mesh body exactly once per workgroup (shared atomics
+ * keep their meaning) and never goes through the NGG Mesh lowering. The pipeline handed to the
+ * application is the index route's vertex/fragment pipeline itself. */
+VkResult
+radv_bc250_task_idx_pipeline_create(struct radv_device *device, const VkGraphicsPipelineCreateInfo *pCreateInfo,
+                                    const VkAllocationCallbacks *pAllocator, VkPipeline *pPipeline)
+{
+   const bool trace = device->bc250_env.trace_compile;
+   const VkPipelineShaderStageCreateInfo *task_info = NULL;
+   bool has_mesh = false;
+   for (uint32_t i = 0; i < pCreateInfo->stageCount; i++) {
+      if (pCreateInfo->pStages[i].stage == VK_SHADER_STAGE_TASK_BIT_EXT)
+         task_info = &pCreateInfo->pStages[i];
+      else if (pCreateInfo->pStages[i].stage == VK_SHADER_STAGE_MESH_BIT_EXT)
+         has_mesh = true;
+   }
+   /* A Mesh-only pipeline runs behind a built-in Task stage (bc250_idx_mesh_only_task). */
+   const bool mesh_only = !task_info && device->bc250_env.task_idx_mesh_only;
+   if ((!task_info && !mesh_only) || !has_mesh || !pCreateInfo->layout)
+      return VK_ERROR_FEATURE_NOT_PRESENT;
+   const VkPipelineCreateFlags2 flags = vk_graphics_pipeline_create_flags(pCreateInfo);
+   if (flags & (VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR | VK_PIPELINE_CREATE_2_INDIRECT_BINDABLE_BIT_EXT))
+      return VK_ERROR_FEATURE_NOT_PRESENT;
+   VK_FROM_HANDLE(radv_pipeline_layout, layout, pCreateInfo->layout);
+
+   nir_shader *task;
+   if (mesh_only) {
+      task = bc250_idx_mesh_only_task(device);
+   } else {
+      struct radv_shader_stage ts = {0};
+      const struct radv_shader_stage_key ts_key =
+         radv_pipeline_get_shader_key(&device->compiler_info, task_info, flags, pCreateInfo->pNext);
+      radv_pipeline_stage_init(flags, task_info, layout, &ts_key, &ts);
+      if (ts.layout.mapping) {
+         if (trace)
+            fprintf(stderr, "BC250 TASK IDX: declined (stage layout mapping)\n");
+         return VK_ERROR_FEATURE_NOT_PRESENT;
+      }
+      const VkPipelineRenderingCreateInfo *rendering = vk_get_pipeline_rendering_create_info(pCreateInfo);
+      struct radv_spirv_to_nir_options options = {.lower_view_index_to_zero = !(rendering && rendering->viewMask)};
+      task = radv_shader_spirv_to_nir_cached(&device->compiler_info, NULL, &ts, &options, false);
+      if (!task)
+         return VK_ERROR_FEATURE_NOT_PRESENT;
+      /* The producer runs once for all views (as on the hybrid route): a Task shader reading ViewIndex is refused. */
+      nir_shader_gather_info(task, nir_shader_get_entrypoint(task));
+      if (BITSET_TEST(task->info.system_values_read, SYSTEM_VALUE_VIEW_INDEX)) {
+         if (trace)
+            fprintf(stderr, "BC250 TASK IDX: declined (multiview Task shader reads ViewIndex)\n");
+         ralloc_free(task);
+         return VK_ERROR_FEATURE_NOT_PRESENT;
+      }
+      /* As the hybrid producer: application constants from the copied block, DrawID the draw's. */
+      NIR_PASS(_, task, nir_shader_intrinsics_pass, bc250_lower_application_constants, nir_metadata_control_flow, NULL);
+   }
+
+   struct radv_graphics_pipeline route = {0};
+   const struct bc250_idx_task_params params = {.task_payload_size = task->info.task_payload_size,
+                                                .allocator = pAllocator, .mesh_only = mesh_only};
+   const char *why = NULL;
+   bc250_idx_create(device, &route, pCreateInfo, &params, &why);
+   if (!route.bc250_idx_gfx) {
+      if (trace)
+         fprintf(stderr, "BC250 TASK IDX: declined (%s)\n", why ? why : "index route");
+      ralloc_free(task);
+      return VK_ERROR_FEATURE_NOT_PRESENT;
+   }
+   VK_FROM_HANDLE(radv_pipeline, base, route.bc250_idx_gfx);
+   struct radv_graphics_pipeline *pipeline = radv_pipeline_to_graphics(base);
+   pipeline->bc250_idx_layout = route.bc250_idx_layout;
+   pipeline->bc250_idx_cs_ind = route.bc250_idx_cs_ind;
+   pipeline->bc250_idx_setup = route.bc250_idx_setup;
+   pipeline->bc250_idx_setup_layout = route.bc250_idx_setup_layout;
+   pipeline->bc250_idx_vertices = route.bc250_idx_vertices;
+   pipeline->bc250_idx_primitives = route.bc250_idx_primitives;
+   pipeline->bc250_idx_vertex_stride = route.bc250_idx_vertex_stride;
+   pipeline->bc250_idx_output_bytes = route.bc250_idx_output_bytes;
+   pipeline->bc250_payload_stride = route.bc250_payload_stride;
+   pipeline->bc250_idx_gfx = route.bc250_idx_gfx;
+   pipeline->bc250_task_idx = true;
+   /* Passes after the first are skipped on the GPU when nothing overflowed (about 170 dwords each, no drain),
+    * so default to the maximum. RADV_BC250_MESH_TASK_IDX_PASSES overrides it. */
+   pipeline->bc250_task_idx_passes = device->bc250_env.task_idx_passes ? device->bc250_env.task_idx_passes : 16;
+   /* Larger producer chunks need fewer indirect chunk slots (each carries its index passes): the largest power
+    * of two within 32 MiB of records and payloads, and within the passes for one Mesh workgroup per Task
+    * workgroup; between BC250_TASK_CHUNK and BC250_TASK_IDX_MAX_CHUNK. */
+   const uint64_t group_bytes = (uint64_t)pipeline->bc250_idx_primitives * 12 + pipeline->bc250_idx_output_bytes;
+   const uint64_t by_scratch = (32ull << 20) / (12 + pipeline->bc250_payload_stride);
+   const uint64_t by_passes = (uint64_t)pipeline->bc250_task_idx_passes * (device->bc250_env.idx_pool_bytes - 256) /
+                              MAX2(group_bytes, 1);
+   unsigned chunk = BC250_TASK_CHUNK;
+   while (chunk * 2 <= BC250_TASK_IDX_MAX_CHUNK && chunk * 2 <= by_scratch && chunk * 2 <= by_passes)
+      chunk *= 2;
+   VkResult result = bc250_create_task_producer(device, pipeline, task, layout, false, chunk);
+   ralloc_free(task);
+   if (result != VK_SUCCESS) {
+      if (trace)
+         fprintf(stderr, "BC250 TASK IDX: declined (producer %d)\n", result);
+      radv_DestroyPipeline(radv_device_to_handle(device), route.bc250_idx_gfx, pAllocator);
+      return VK_ERROR_FEATURE_NOT_PRESENT;
+   }
+   if (trace)
+      fprintf(stderr, "BC250 TASK IDX: applied%s V=%u P=%u payload_stride=%u output_bytes=%u passes=%u chunk=%u\n",
+              mesh_only ? " (Mesh-only)" : "", pipeline->bc250_idx_vertices, pipeline->bc250_idx_primitives, pipeline->bc250_payload_stride,
+              pipeline->bc250_idx_output_bytes, pipeline->bc250_task_idx_passes, bc250_task_chunk(pipeline));
+   *pPipeline = route.bc250_idx_gfx;
+   return VK_SUCCESS;
+}
+
 /* Command buffers may be pending concurrently, or submitted repeatedly, so their written ranges stay private to
  * the recording until it is reset or destroyed (neither is allowed while it is pending). Share a device-wide
- * reservation budget instead of aliasing their storage: the 512 MiB carve-out keeps at most 128 MiB for this
- * optional route, and allocation failure takes Mesh. A reset or destroyed command buffer returns its pages and
+ * reservation budget instead of aliasing their storage (bc250_idx_storage_limit); allocation failure takes Mesh
+ * (index route) or skips the draw (Task index route). A reset or destroyed command buffer returns its pages and
  * pool to a device spare list that the next recording takes from, so steady-state frames create no buffers and
- * idle command buffers hold no storage. The spare list keeps at most 32 MiB; the rest is freed. A recording uses
- * at most 16 MiB of pages. The side stream (command memory, not counted here) persists with its command buffer. */
-#define BC250_IDX_STORAGE_BYTES (128u << 20)
+ * idle command buffers hold no storage. The spare list keeps at most a quarter of the budget; the rest is freed.
+ * A recording uses at most 16 MiB of pages. The side stream (command memory, not counted here) persists with its
+ * command buffer. */
 #define BC250_IDX_PAGE_BYTES (16u << 20)
-#define BC250_IDX_SPARE_BYTES (32u << 20)
 
 static void
 bc250_idx_spare_put(struct radv_device *device, struct radeon_winsys_bo *bo, uint32_t size, bool pool)
 {
    simple_mtx_lock(&device->bc250_idx_spare_mtx);
    const unsigned n = device->bc250_idx_spare_count;
-   if (n < ARRAY_SIZE(device->bc250_idx_spare) && size <= BC250_IDX_SPARE_BYTES - device->bc250_idx_spare_bytes) {
+   if (n < ARRAY_SIZE(device->bc250_idx_spare) && size <= device->bc250_idx_spare_limit - device->bc250_idx_spare_bytes) {
       device->bc250_idx_spare[n].bo = bo;
       device->bc250_idx_spare[n].size = size;
       device->bc250_idx_spare[n].pool = pool;
@@ -7852,7 +8412,7 @@ bc250_idx_reserve_once(struct radv_device *device, uint32_t bytes)
 {
    uint32_t old = p_atomic_read(&device->bc250_idx_storage_bytes);
    do {
-      if (bytes > BC250_IDX_STORAGE_BYTES - old)
+      if (bytes > device->bc250_idx_storage_limit - old)
          return false;
       uint32_t seen = p_atomic_cmpxchg(&device->bc250_idx_storage_bytes, old, old + bytes);
       if (seen == old)
@@ -7897,7 +8457,7 @@ bc250_idx_create_storage(struct radv_device *device, uint64_t size, bool cpu, co
       (cpu ? RADEON_FLAG_CPU_ACCESS : RADEON_FLAG_NO_CPU_ACCESS | (gtt ? RADEON_FLAG_GTT_WC : 0));
    VkResult result = radv_bo_create(device, NULL, size, 4096, domain, flags,
                                     RADV_BO_PRIORITY_SCRATCH, 0, true, bo);
-   if (result == VK_SUCCESS && getenv("BC250_IDX_TRACE"))
+   if (result == VK_SUCCESS && device->bc250_env.idx_trace)
       fprintf(stderr, "BC250 IDX STORAGE: %s domain=%s cpu=%u wc=%u bytes=%" PRIu64 "\n",
               kind, gtt ? "GTT" : "VRAM", cpu, !!(flags & RADEON_FLAG_GTT_WC), size);
    return result;
@@ -7968,7 +8528,7 @@ radv_bc250_idx_storage_reset(struct radv_cmd_buffer *cmd_buffer, bool destroy)
    cmd_buffer->bc250_idx_npages = 0;
    if (cmd_buffer->bc250_idx_pool_bo) {
       const uint32_t pool_bytes = cmd_buffer->bc250_idx_pool_capacity * 4 + 256;
-      if (getenv("RADV_BC250_IDX_DEBUG")) {
+      if (radv_cmd_buffer_device(cmd_buffer)->bc250_env.idx_debug) {
          /* RADV_BC250_IDX_DEBUG keeps its mapped pool private. */
          radv_bo_destroy(device, NULL, cmd_buffer->bc250_idx_pool_bo);
          p_atomic_add(&device->bc250_idx_storage_bytes, -(int32_t)pool_bytes);
@@ -7984,6 +8544,7 @@ radv_bc250_idx_storage_reset(struct radv_cmd_buffer *cmd_buffer, bool destroy)
    cmd_buffer->bc250_idx_added = 0;
    cmd_buffer->bc250_idx_pool_used = false;
    cmd_buffer->bc250_idx_batch_upload_bytes = 0;
+   cmd_buffer->bc250_task_idx_tables[0] = cmd_buffer->bc250_task_idx_tables[1] = 0;
 }
 
 /* Compute state tracked for the stream being recorded: everything is re-emitted after a stream switch. */
@@ -8079,7 +8640,7 @@ bc250_idx_batch_open(struct radv_cmd_buffer *cmd_buffer)
    if (cmd_buffer->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY || cmd_buffer->gang.cs ||
        cmd_buffer->bc250_dgc_upload_va || cmd_buffer->cs->buffered_sh_regs.num || !device->ws->cs_merge_buffers)
       return false;
-   const bool setup_batch = debug_get_bool_option("RADV_BC250_MESH_IDXPASS_SETUP_BATCH", false);
+   const bool setup_batch = device->bc250_env.idx_setup_batch;
    const unsigned batch_bytes = BC250_IDX_BATCH_DW * 4 + (setup_batch ? RADV_BC250_IDX_SETUP_BATCH_BYTES : 0);
    if (cmd_buffer->bc250_idx_batch_upload_bytes > (8u << 20) - batch_bytes)
       return false; /* Bounded side-stream bodies; remaining passes run inline. */
@@ -8140,9 +8701,7 @@ radv_bc250_idx_batch_close(struct radv_cmd_buffer *cmd_buffer, bool discard)
    cmd_buffer->bc250_idx_setup_list_va = 0;
    cmd_buffer->bc250_idx_setup_begin_dw = cmd_buffer->bc250_idx_setup_end_dw = 0;
    if (!discard) {
-      static int trim = -1;
-      if (trim < 0)
-         trim = debug_get_bool_option("RADV_BC250_MESH_IDXPASS_BATCH_TRIM", true);
+      const bool trim = radv_cmd_buffer_device(cmd_buffer)->bc250_env.idx_batch_trim;
       /* One wait for every pass of the batch, still inside the call. */
       struct radv_cmd_stream *main_cs = cmd_buffer->cs;
       const enum radv_cmd_flush_bits saved = cmd_buffer->state.flush_bits;
@@ -8178,7 +8737,7 @@ radv_bc250_idx_batch_close(struct radv_cmd_buffer *cmd_buffer, bool discard)
          bc250_idx_nop_fill(body, cap);
          vk_command_buffer_set_error(&cmd_buffer->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
       }
-      if (getenv("BC250_IDX_TRACE"))
+      if (radv_cmd_buffer_device(cmd_buffer)->bc250_env.idx_trace)
          fprintf(stderr, "BC250 IDX BATCH: close dw=%u of %u unchained=%u exec_dw=%u flags=0x%x trim=%u "
                          "sync_dw=%u tail=0x%08x main_grew=%u pad_dw=%u\n",
                  side->b->cdw, cap, side->b->buf == cmd_buffer->bc250_idx_batch_buf,
@@ -8186,11 +8745,11 @@ radv_bc250_idx_batch_close(struct radv_cmd_buffer *cmd_buffer, bool discard)
                  side->b->cdw - producer_dw, side->b->cdw >= 2 ? side->b->buf[side->b->cdw - 2] : 0,
                  (uintptr_t)size_word < (uintptr_t)main_cs->b->buf ||
                  (uintptr_t)size_word >= (uintptr_t)(main_cs->b->buf + main_cs->b->max_dw), pad_dw);
-      if (setup_list && getenv("BC250_IDX_TRACE"))
+      if (setup_list && radv_cmd_buffer_device(cmd_buffer)->bc250_env.idx_trace)
          fprintf(stderr, "BC250 IDX SETUP: close calls=%u dispatches=%u waits=%u bytes=%zu shared=%u\n",
                  setup_list[0], setup_list[0] != 0, setup_list[0] != 0,
                  (size_t)RADV_BC250_IDX_SETUP_BATCH_BYTES, setup_list[0] > 1);
-      if (getenv("BC250_IDX_CAPTURE_BATCH")) {
+      if (radv_cmd_buffer_device(cmd_buffer)->bc250_env.idx_capture_batch) {
          /* CPU packet evidence only; no tracing hardware or clock controls. */
          for (uint32_t offset = 0; offset < side->b->cdw; offset += 64) {
             fprintf(stderr, "BC250 IDX WORDS: offset=%u words=", offset);
@@ -8209,10 +8768,7 @@ static bool
 bc250_idx_batch_begin(struct radv_cmd_buffer *cmd_buffer, struct radv_cmd_stream **main_cs,
                       enum radv_cmd_flush_bits *saved_flush)
 {
-   static int enabled = -1;
-   if (enabled < 0)
-      enabled = debug_get_bool_option("RADV_BC250_MESH_IDXPASS_BATCH", true);
-   if (!enabled)
+   if (!radv_cmd_buffer_device(cmd_buffer)->bc250_env.idx_batch)
       return false;
    if (cmd_buffer->bc250_idx_batch &&
        cmd_buffer->bc250_idx_batch->b->cdw + BC250_IDX_PASS_DW > cmd_buffer->bc250_idx_batch_capacity)
@@ -8296,7 +8852,7 @@ bc250_idx_setup_promote(struct radv_cmd_buffer *cmd_buffer, struct radv_graphics
     * Forget register knowledge again before recording the next producer. */
    radv_init_cmd_stream(device, side, AMD_IP_GFX);
    bc250_idx_dirty_compute(cmd_buffer);
-   if (getenv("BC250_IDX_TRACE"))
+   if (radv_cmd_buffer_device(cmd_buffer)->bc250_env.idx_trace)
       fprintf(stderr, "BC250 IDX SETUP: promote begin=%u end=%u replacement_end=%u preserved_dw=%u "
                       "sync_dw=%u tail=0x%08x\n",
               begin, end, replacement_end, tail_dw, replacement_end - sync_start,
@@ -8408,8 +8964,6 @@ bc250_idx_counting_queries(const struct radv_cmd_buffer *cmd_buffer)
  * indirect-count draw, in order and with their own DrawID (its count is 0 when every record fits). */
 /* Bound the persistent indirect pool to 16 MiB per command buffer, within the shared device budget.
  * Records beyond the remaining capacity keep their order and DrawID through the Mesh fallback. */
-#define BC250_IDX_POOL_MAX_BYTES (16ull << 20)
-#define BC250_IDX_POOL_BYTES (16ull << 20)
 
 bool
 radv_bc250_draw_idx_indirect(struct radv_cmd_buffer *cmd_buffer, struct radv_graphics_pipeline *pipeline,
@@ -8429,29 +8983,24 @@ radv_bc250_draw_idx_indirect(struct radv_cmd_buffer *cmd_buffer, struct radv_gra
    if (pipeline->bc250_idx_automatic &&
        !radv_bc250_idx_cost_use_stored_indirect(&pipeline->bc250_idx_cost, cmd_buffer->push_constants,
                                       sizeof(cmd_buffer->push_constants))) {
-      if (getenv("BC250_IDX_TRACE"))
+      if (radv_cmd_buffer_device(cmd_buffer)->bc250_env.idx_trace)
          fprintf(stderr, "BC250 MESH AUTO: indirect Mesh (light or unknown work)\n");
       return false;
    }
-   if (pipeline->bc250_idx_automatic && getenv("BC250_IDX_TRACE"))
+   if (pipeline->bc250_idx_automatic && radv_cmd_buffer_device(cmd_buffer)->bc250_env.idx_trace)
       fprintf(stderr, "BC250 MESH AUTO: indirect stored\n");
    cmd_buffer->bc250_diag_idx_indirect++;
    cmd_buffer->bc250_diag_idx_records += max_count;
    /* One pool per recording (from the device spare list when possible); its first setup starts it empty. */
    if (!cmd_buffer->bc250_idx_pool_bo) {
-      /* RADV_BC250_IDX_POOL_BYTES (debug): a smaller pool exercises the Mesh fallback. */
-      static uint64_t pool_bytes = 0;
-      if (!pool_bytes)
-         pool_bytes = CLAMP(debug_get_num_option("RADV_BC250_IDX_POOL_BYTES", BC250_IDX_POOL_BYTES), 4096,
-                            BC250_IDX_POOL_MAX_BYTES);
-      pool_bytes = ALIGN_POT(pool_bytes, 4096);
-      const bool dbg = getenv("RADV_BC250_IDX_DEBUG") != NULL;
+      const uint64_t pool_bytes = radv_cmd_buffer_device(cmd_buffer)->bc250_env.idx_pool_bytes;
+      const bool dbg = radv_cmd_buffer_device(cmd_buffer)->bc250_env.idx_debug;
       uint32_t spare_bytes;
       cmd_buffer->bc250_idx_pool_bo =
          dbg ? NULL : bc250_idx_spare_take(device, pool_bytes, pool_bytes, true, &spare_bytes);
       if (!cmd_buffer->bc250_idx_pool_bo) {
          if (!bc250_idx_reserve(device, pool_bytes)) {
-            if (getenv("BC250_IDX_TRACE"))
+            if (radv_cmd_buffer_device(cmd_buffer)->bc250_env.idx_trace)
                fprintf(stderr, "BC250 IDX: indirect Mesh fallback (storage unavailable)\n");
             return false;
          }
@@ -8476,7 +9025,7 @@ radv_bc250_draw_idx_indirect(struct radv_cmd_buffer *cmd_buffer, struct radv_gra
    const uint64_t dims_bytes = ALIGN_POT((uint64_t)max_count * 12, 16), draws_bytes = ALIGN_POT((uint64_t)max_count * 20, 16);
    uint64_t table;
    const uint64_t table_bytes = prefix_bytes + dims_bytes + draws_bytes + (uint64_t)max_count * 12;
-   if (getenv("RADV_BC250_IDX_DEBUG") && cmd_buffer->bc250_idx_dbg_n < 8 && table_bytes < (1u << 20)) {
+   if (radv_cmd_buffer_device(cmd_buffer)->bc250_env.idx_debug && cmd_buffer->bc250_idx_dbg_n < 8 && table_bytes < (1u << 20)) {
       unsigned toff;
       void *tmap;
       if (!radv_cmd_buffer_upload_alloc_aligned(cmd_buffer, table_bytes, 256, &toff, &tmap))
@@ -8551,10 +9100,10 @@ radv_bc250_draw_idx_indirect(struct radv_cmd_buffer *cmd_buffer, struct radv_gra
       if (shared_setup)
          cmd_buffer->bc250_idx_setup_end_dw = cmd_buffer->cs->b->cdw;
    }
-   if (getenv("BC250_IDX_TRACE"))
+   if (radv_cmd_buffer_device(cmd_buffer)->bc250_env.idx_trace)
       fprintf(stderr, "BC250 IDX SETUP: call shared=%u dispatch=%u wait=%u reset=%u sync_dw=%u tail=0x%08x\n",
               shared_setup, setup_dispatch, setup_dispatch, reset, setup_sync_dw, setup_sync_tail);
-   if (setup_dispatch && getenv("BC250_IDX_TRACE"))
+   if (setup_dispatch && radv_cmd_buffer_device(cmd_buffer)->bc250_env.idx_trace)
       fprintf(stderr, "BC250 IDX SETUP: ordinary begin=%u end=%u\n", setup_begin_dw, cmd_buffer->cs->b->cdw);
    const struct radv_dispatch_info pass = {.indirect_va = table + 8};
    bc250_idx_emit_compute(cmd_buffer, pipeline->bc250_idx_cs_ind, &constants, sizeof(constants), &pass, true);
@@ -8591,6 +9140,202 @@ radv_bc250_draw_idx_indirect(struct radv_cmd_buffer *cmd_buffer, struct radv_gra
 
 /* One Mesh draw of x*y*z workgroups: the index pass writes x*y*z*P triangles, then one indexed draw of the
  * internal pipeline renders them. Returns false (Mesh route) when the grid does not fit the draw's encoding. */
+/* RADV_BC250_MESH_TASK_IDX: one stored index pass over Mesh launch records (12-byte stride): a hybrid producer
+ * chunk, or the previous pass's overflow suffix (records that fitted are zero there). Same tables, setup and
+ * draw as radv_bc250_draw_idx_indirect, without its declines, batching and Mesh fallback; the pool restarts
+ * at zero when reset_pool is set (the caller drains its readers first). False when no storage exists. */
+static uint64_t
+bc250_idx_task_table_bytes(uint32_t max_count)
+{
+   return ALIGN_POT(32 + (uint64_t)(max_count + 1) * 4, 16) + ALIGN_POT((uint64_t)max_count * 12, 16) +
+          ALIGN_POT((uint64_t)max_count * 20, 16) + (uint64_t)max_count * 12;
+}
+
+static bool
+bc250_idx_task_pass(struct radv_cmd_buffer *cmd_buffer, struct radv_graphics_pipeline *pipeline, uint64_t records,
+                    uint32_t max_count, uint64_t count_va, uint64_t payload, uint32_t draw_id, unsigned slot,
+                    unsigned view, uint32_t draw_view_mask, uint64_t *mesh_out, uint64_t *table_out)
+{
+   struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
+   if (!cmd_buffer->bc250_idx_pool_bo) {
+      const uint64_t pool_bytes = device->bc250_env.idx_pool_bytes;
+      uint32_t spare_bytes;
+      cmd_buffer->bc250_idx_pool_bo = bc250_idx_spare_take(device, pool_bytes, pool_bytes, true, &spare_bytes);
+      if (!cmd_buffer->bc250_idx_pool_bo) {
+         if (!bc250_idx_reserve(device, pool_bytes))
+            return false;
+         if (bc250_idx_create_storage(device, pool_bytes, false, "pool", &cmd_buffer->bc250_idx_pool_bo) != VK_SUCCESS) {
+            cmd_buffer->bc250_idx_pool_bo = NULL;
+            p_atomic_add(&device->bc250_idx_storage_bytes, -(int32_t)pool_bytes);
+            return false;
+         }
+      }
+      cmd_buffer->bc250_idx_pool = radv_buffer_get_va(cmd_buffer->bc250_idx_pool_bo);
+      cmd_buffer->bc250_idx_pool_capacity = (pool_bytes - 256) / 4;
+   }
+   if (!cmd_buffer->bc250_idx_pool_used)
+      radv_cs_add_buffer(device->ws, cmd_buffer->cs->b, cmd_buffer->bc250_idx_pool_bo);
+   const uint64_t pool = cmd_buffer->bc250_idx_pool;
+   /* Every pass drains the previous readers first (the caller), so two table sets sized for a full producer
+    * chunk serve all passes of the command buffer: pass p reads set (p - 1) & 1 and writes set p & 1. */
+   assert(max_count <= BC250_TASK_IDX_MAX_CHUNK);
+   if (!cmd_buffer->bc250_task_idx_tables[slot] &&
+       !bc250_idx_alloc(cmd_buffer, bc250_idx_task_table_bytes(BC250_TASK_IDX_MAX_CHUNK),
+                        &cmd_buffer->bc250_task_idx_tables[slot]))
+      return false;
+   const uint64_t table = cmd_buffer->bc250_task_idx_tables[slot];
+   const uint64_t prefix_bytes = ALIGN_POT(32 + (uint64_t)(max_count + 1) * 4, 16);
+   const uint64_t dims_bytes = ALIGN_POT((uint64_t)max_count * 12, 16), draws_bytes = ALIGN_POT((uint64_t)max_count * 20, 16);
+   const uint64_t dims = table + prefix_bytes, draws = dims + dims_bytes, mesh = draws + draws_bytes;
+   unsigned coffset;
+   void *cmap;
+   if (!radv_cmd_buffer_upload_alloc_aligned(cmd_buffer, MAX_PUSH_CONSTANTS_SIZE, 256, &coffset, &cmap))
+      return false;
+   memcpy(cmap, cmd_buffer->push_constants, MAX_PUSH_CONSTANTS_SIZE);
+   const struct bc250_idx_setup_args args = {
+      .records = records, .count = count_va, .table = table, .dims = dims, .draws = draws, .mesh = mesh, .pool = pool,
+      .stride = 12, .max_count = max_count, .capacity = cmd_buffer->bc250_idx_pool_capacity,
+      .prims = pipeline->bc250_idx_primitives, .reset = 1,
+      .vertex_stride = pipeline->bc250_idx_vertex_stride, .output_bytes = pipeline->bc250_idx_output_bytes,
+   };
+   const struct bc250_constants constants = {
+      .xyz = table, .payload = pool + 256, .application_draw_id = draw_id,
+      .application_constants = radv_cmd_buffer_upload_va(cmd_buffer) + coffset,
+      .input = dims, .input_count = draws, .compute_args = payload,
+      .split_piece = view, /* ViewIndex of the pass (radv_bc250_idx_build_task_cs) */
+   };
+   cmd_buffer->bc250_idx_pool_used = true;
+   cmd_buffer->bc250_diag_idx_indirect++;
+   cmd_buffer->bc250_diag_idx_records += max_count;
+
+   const struct radv_dispatch_info one = {.blocks = {1, 1, 1}};
+   bc250_idx_emit_compute(cmd_buffer, pipeline->bc250_idx_setup, &args, sizeof(args), &one, false);
+   cmd_buffer->state.flush_bits |= RADV_CMD_FLAG_CS_PARTIAL_FLUSH | RADV_CMD_FLAG_INV_SCACHE | RADV_CMD_FLAG_INV_VCACHE;
+   radv_emit_cache_flush(cmd_buffer);
+   radeon_check_space(device->ws, cmd_buffer->cs->b, 4);
+   ac_emit_cp_pfp_sync_me(cmd_buffer->cs->b, false);
+
+   const struct radv_dispatch_info pass = {.indirect_va = table + 8};
+   bc250_idx_emit_compute(cmd_buffer, pipeline->bc250_idx_cs_ind, &constants, sizeof(constants), &pass, true);
+   cmd_buffer->state.flush_bits |= RADV_CMD_FLAG_CS_PARTIAL_FLUSH | RADV_CMD_FLAG_INV_VCACHE | RADV_CMD_FLAG_INV_SCACHE;
+   radv_emit_cache_flush(cmd_buffer);
+   radeon_check_space(device->ws, cmd_buffer->cs->b, 4);
+   ac_emit_cp_pfp_sync_me(cmd_buffer->cs->b, false);
+
+   struct bc250_idx_saved saved;
+   bc250_idx_draw_begin(cmd_buffer, pipeline, pool + 256, (uint64_t)cmd_buffer->bc250_idx_pool_capacity * 4, &constants,
+                        &saved);
+   const VkDrawIndirectCount2InfoKHR draw = {.sType = VK_STRUCTURE_TYPE_DRAW_INDIRECT_COUNT_2_INFO_KHR,
+      .addressRange = {.address = draws, .size = (uint64_t)max_count * 20, .stride = 20},
+      .countAddressRange = {.address = table, .size = 4}, .maxDrawCount = max_count};
+   /* Multiview: this pass's outputs belong to one view; draw only that view. */
+   const uint32_t view_mask = cmd_buffer->state.render.view_mask;
+   if (draw_view_mask)
+      cmd_buffer->state.render.view_mask = draw_view_mask;
+   radv_CmdDrawIndexedIndirectCount2KHR(radv_cmd_buffer_to_handle(cmd_buffer), &draw);
+   cmd_buffer->state.render.view_mask = view_mask;
+   bc250_idx_draw_end(cmd_buffer, &saved);
+   radv_bc250_idx_restore(cmd_buffer);
+   if (device->bc250_env.idx_trace)
+      fprintf(stderr, "BC250 TASK IDX: pass records=%u slot=%u view=%u\n", max_count, slot, view);
+   *mesh_out = mesh;
+   *table_out = table;
+   return true;
+}
+
+static void
+bc250_task_idx_skip(struct radv_device *device, const char *why)
+{
+   static int warned;
+   if (!__atomic_exchange_n(&warned, 1, __ATOMIC_RELAXED))
+      fprintf(stderr, "radv/bc250: Task index route draw skipped (%s, storage %u of %u MiB); further skips are not "
+              "reported\n", why, p_atomic_read(&device->bc250_idx_storage_bytes) >> 20,
+              device->bc250_idx_storage_limit >> 20);
+}
+
+/* RADV_BC250_MESH_TASK_IDX consumer: replaces the hybrid Task path's Mesh draw over a producer chunk. Each
+ * further pass draws the previous pass's overflow suffix (setup writes it as ordinary records plus a GPU
+ * count) after a drain, with the pool restarting at zero, so primitive order is kept. */
+static void
+bc250_task_idx_consume(struct radv_cmd_buffer *cmd_buffer, struct radv_graphics_pipeline *pipeline,
+                       const struct bc250_constants *cc, uint64_t records, uint32_t max_count, uint64_t count_va)
+{
+   if (!max_count)
+      return;
+   /* Device-generated commands capture each sequence into a temporary recording: this route's pool and tables
+    * would belong to it and be freed while the GPU still uses them. SIMULTANEOUS_USE is fine on one queue: every
+    * pass drains earlier work before it rewrites the pool and the table sets (concurrent execution on two
+    * queues is not protected). */
+   if (cmd_buffer->bc250_dgc_upload_va || max_count > BC250_TASK_IDX_MAX_CHUNK) {
+      bc250_task_idx_skip(radv_cmd_buffer_device(cmd_buffer), "device-generated commands");
+      return;
+   }
+   struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
+   const struct radv_physical_device *pdev = radv_device_physical(device);
+   /* Multiview: the producer ran once; the pass chain runs once per view with that view's ViewIndex, each
+    * drawing only into its view. */
+   const uint32_t view_mask = cmd_buffer->state.render.view_mask;
+   u_foreach_bit (view, view_mask ? view_mask : 1) {
+      const uint32_t draw_view_mask = view_mask ? BITFIELD_BIT(view) : 0;
+      uint64_t rec = records, count = count_va;
+      const unsigned passes = pipeline->bc250_task_idx_passes;
+      /* Pass 0 always runs. Pass p > 0 runs only when pass p - 1 left overflow (its 0/1 flag at table + 24), in
+       * nested COND_EXEC regions: a skipped pass also skips every later one, so no pass reads a flag that this
+       * call did not write (the table sets are reused). Each region holds the drain and PFP sync its predicate
+       * needs, so skipped passes cost no drain. */
+      uint32_t *region_buf = NULL;
+      unsigned region_start[16], regions = 0;
+      for (unsigned pass = 0; pass < passes; pass++) {
+         if (pass) {
+            /* Publish pass p - 1's flag to the CP, inside pass p - 1's region. */
+            cmd_buffer->state.flush_bits |= RADV_CMD_FLAG_CS_PARTIAL_FLUSH | RADV_CMD_FLAG_VS_PARTIAL_FLUSH |
+                                            RADV_CMD_FLAG_PS_PARTIAL_FLUSH | RADV_CMD_FLAG_WB_L2 | RADV_CMD_FLAG_INV_L2;
+            radv_emit_cache_flush(cmd_buffer);
+            ac_emit_cp_pfp_sync_me(cmd_buffer->cs->b, false);
+            struct ac_cmdbuf *cs = cmd_buffer->cs->b;
+            if (!region_buf) {
+               /* Inside an indirect chunk's region its reservation must cover these regions too (it checks). */
+               if (!cmd_buffer->bc250_task_cond_region)
+                  radeon_check_space(device->ws, cs, 16384);
+               region_buf = cs->buf;
+            }
+            region_start[regions++] = cs->cdw;
+            ac_emit_cp_cond_exec(cs, pdev->info.gfx_level, count - 20 + 24, 0);
+         }
+         /* Earlier draws read the pool and the table set this pass restarts. */
+         cmd_buffer->state.flush_bits |= RADV_CMD_FLAG_VS_PARTIAL_FLUSH | RADV_CMD_FLAG_PS_PARTIAL_FLUSH |
+                                         RADV_CMD_FLAG_CS_PARTIAL_FLUSH | RADV_CMD_FLAG_INV_VCACHE |
+                                         RADV_CMD_FLAG_INV_SCACHE;
+         uint64_t mesh, table;
+         if (!bc250_idx_task_pass(cmd_buffer, pipeline, rec, max_count, count, cc->payload, cc->application_draw_id,
+                                  pass & 1, view, draw_view_mask, &mesh, &table)) {
+            if (regions) {
+               vk_command_buffer_set_error(&cmd_buffer->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+               return;
+            }
+            bc250_task_idx_skip(device, "index storage unavailable");
+            return;
+         }
+         rec = mesh;
+         count = table + 20;
+      }
+      if (regions) {
+         struct ac_cmdbuf *cs = cmd_buffer->cs->b;
+         /* A region must not span IB chains (all of them were reserved at once). */
+         if (cs->buf != region_buf || cs->cdw - region_start[0] - 5 >= 16384) {
+            vk_command_buffer_set_error(&cmd_buffer->vk, VK_ERROR_UNKNOWN);
+            return;
+         }
+         for (unsigned r = 0; r < regions; r++)
+            region_buf[region_start[r] + 4] = cs->cdw - region_start[r] - 5;
+         if (device->bc250_env.idx_trace)
+            fprintf(stderr, "BC250 TASK IDX: conditional passes=%u dwords=%u\n", regions, cs->cdw - region_start[0] - 5);
+         /* The GPU may have skipped state the CPU recorded as emitted. */
+         bc250_invalidate_after_task_tail(cmd_buffer);
+      }
+   }
+}
+
 bool
 radv_bc250_draw_idx(struct radv_cmd_buffer *cmd_buffer, struct radv_graphics_pipeline *pipeline,
                     uint32_t x, uint32_t y, uint32_t z)
@@ -8607,18 +9352,18 @@ radv_bc250_draw_idx(struct radv_cmd_buffer *cmd_buffer, struct radv_graphics_pip
    if (pipeline->bc250_idx_automatic &&
        (groups < 8 || !radv_bc250_idx_cost_use_stored(&pipeline->bc250_idx_cost, cmd_buffer->push_constants,
                                                     sizeof(cmd_buffer->push_constants)))) {
-      if (getenv("BC250_IDX_TRACE"))
+      if (radv_cmd_buffer_device(cmd_buffer)->bc250_env.idx_trace)
          fprintf(stderr, "BC250 MESH AUTO: direct Mesh (light or unknown work)\n");
       return false;
    }
-   if (pipeline->bc250_idx_automatic && getenv("BC250_IDX_TRACE"))
+   if (pipeline->bc250_idx_automatic && radv_cmd_buffer_device(cmd_buffer)->bc250_env.idx_trace)
       fprintf(stderr, "BC250 MESH AUTO: direct stored\n");
    uint64_t ib_va;
    unsigned coffset;
    void *cmap = NULL;
    const uint64_t bytes = groups * (P * 12 + pipeline->bc250_idx_output_bytes);
    if (!bc250_idx_alloc(cmd_buffer, bytes, &ib_va)) {
-      if (getenv("BC250_IDX_TRACE"))
+      if (radv_cmd_buffer_device(cmd_buffer)->bc250_env.idx_trace)
          fprintf(stderr, "BC250 IDX: direct Mesh fallback (storage unavailable)\n");
       return false;
    }

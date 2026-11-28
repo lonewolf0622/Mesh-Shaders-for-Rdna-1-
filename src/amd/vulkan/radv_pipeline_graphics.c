@@ -9,6 +9,7 @@
  */
 
 #include "meta/radv_meta.h"
+#include "radv_directmesh.h"
 #include "nir/nir.h"
 #include "nir/nir_builder.h"
 #include "nir/nir_serialize.h"
@@ -2533,7 +2534,7 @@ radv_bc250_link_bary_rotation(const struct radv_compiler_info *compiler_info, st
       const bool cid_force = debug_get_bool_option("RADV_BC250_BARY_CORNER_ID_FORCE", false);
       if ((cid_force || !radv_bc250_bary_ref_slots(nir, fs, &raw_slot, &flat_slot)) &&
           producer->stage == MESA_SHADER_MESH && producer->bc250_safe_owned &&
-          compiler_info->key.bc250_mesh_safe_corners && debug_get_bool_option("RADV_BC250_BARY_CORNER_ID", false) &&
+          compiler_info->key.bc250_mesh_safe_corners && radv_dm_bool("RADV_BC250_BARY_CORNER_ID", false) &&
           radv_bc250_bary_cid_slot(nir, fs, &cid_slot)) {
          /* RADV_BC250_BARY_CORNER_ID: one slot carries each private corner's number (0, 1, 2);
           * the fragment shader finds the raw slot holding corner 0. */
@@ -2752,12 +2753,12 @@ radv_graphics_shaders_compile(const struct radv_compiler_info *compiler_info, st
        /* RADV_BC250_MESH_SAFE_PIECES_EXT: every split piece (Task pieces included) takes the
         * private-corner export, not only pieces with barycentrics or per-primitive data. */
        (compiler_info->bc250x.safe_pieces_ext && compiler_info->key.bc250_mesh_safe_bary_last &&
-        owned_ms->bc250_split_mesh && debug_get_bool_option("RADV_BC250_MESH_SAFE_SPLIT_PIECES", false))) &&
+        owned_ms->bc250_split_mesh && radv_dm_bool("RADV_BC250_MESH_SAFE_SPLIT_PIECES", false))) &&
       owned_ms->nir->info.mesh.max_vertices_out <= 256;
    /* RADV_BC250_MESH_SAFE_SPLIT_PIECES (default 0): every split piece (Task replay or the direct
     * Mesh-only split) is its own workgroup exporting its own slice, like the one-piece case, so it
     * takes the private-corner export too; a missing fragment shader (rasterizer discard) is allowed. */
-   const bool safe_split_pieces = debug_get_bool_option("RADV_BC250_MESH_SAFE_SPLIT_PIECES", false) &&
+   const bool safe_split_pieces = radv_dm_bool("RADV_BC250_MESH_SAFE_SPLIT_PIECES", false) &&
       compiler_info->key.bc250_mesh_safe_bary_last && tiny_bary && owned_ms->bc250_split_mesh;
    const bool no_fs_ok = safe_split_pieces && !stages[MESA_SHADER_FRAGMENT].nir;
    /* RADV_BC250_MESH_SAFE_PIECES_EXT: an unsplit subgroup-free wave32 Mesh shader with 33..64 primitives
@@ -2948,7 +2949,7 @@ radv_graphics_shaders_compile(const struct radv_compiler_info *compiler_info, st
       /* RADV_BC250_MESH_SPLIT_ANY: a Mesh shader without a fragment shader (rasterizer discard)
        * expands against an empty fragment shader: no varying is read, only positions export. */
       nir_shader *bc250_empty_fs = NULL;
-      if (!stages[MESA_SHADER_FRAGMENT].nir && debug_get_bool_option("RADV_BC250_MESH_SPLIT_ANY", false))
+      if (!stages[MESA_SHADER_FRAGMENT].nir && radv_dm_bool("RADV_BC250_MESH_SPLIT_ANY", false))
          bc250_empty_fs = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, bc250_mesh->options,
                                                          "bc250_empty_fs").shader;
       bool bc250_expanded = radv_bc250_expand_primitive_attributes(bc250_mesh, bc250_empty_fs ? bc250_empty_fs : stages[MESA_SHADER_FRAGMENT].nir, compiler_info->key.bc250_compact_vertices &&
@@ -3867,11 +3868,9 @@ radv_graphics_pipeline_compile(struct radv_graphics_pipeline *pipeline, const Vk
       async_job->skip_shaders_cache = skip_shaders_cache;
       async_job->gfx_state = gfx_state->key.gfx_state;
       util_queue_fence_init(&async_job->fence);
+      /* Queued by radv_graphics_pipeline_create once the pipeline is fully initialized: the worker
+       * copies the whole pipeline for the cache entry and must not race with the rest of creation. */
       pipeline->bc250_async = async_job;
-      util_queue_add_job(&device->bc250_async_queue, async_job, &async_job->fence, radv_bc250_async_execute, NULL, 0);
-      if (getenv("BC250_TRACE_COMPILE"))
-         fprintf(stderr, "BC250 ASYNC COMPILE: quick binaries bound, optimized queued (stages 0x%x)\n",
-                 async_job->stage_mask);
    } else if (!skip_shaders_cache) {
       radv_pipeline_cache_insert(device, cache, &pipeline->base);
    }
@@ -4304,7 +4303,7 @@ radv_graphics_pipeline_init(struct radv_graphics_pipeline *pipeline, struct radv
          const bool multiview_pipeline = gfx_state.vk.mv && gfx_state.vk.mv->view_mask;
          for (unsigned pass = 0; pass < (multiview_pipeline ? 2u : 1u); pass++) {
             if (!(result == VK_ERROR_FEATURE_NOT_PRESENT && (active_stages & VK_SHADER_STAGE_MESH_BIT_EXT) &&
-                  debug_get_bool_option("RADV_BC250_MESH_SPLIT_ANY", false) &&
+                  radv_dm_bool("RADV_BC250_MESH_SPLIT_ANY", false) &&
                   radv_device_physical(device)->bc250_native_mesh && pipeline->base.type == RADV_PIPELINE_GRAPHICS &&
                   !vk_find_struct_const(pCreateInfo->pNext, PIPELINE_LIBRARY_CREATE_INFO_KHR) &&
                   radv_bc250_fit_reset(device, pipeline, pCreateInfo, &gfx_state, active_stages, false, 0)))
@@ -4389,9 +4388,24 @@ radv_graphics_pipeline_create(VkDevice _device, VkPipelineCache _cache, const Vk
    pipeline->base.create_flags = vk_graphics_pipeline_create_flags(pCreateInfo);
    pipeline->base.is_internal = _cache == device->meta_state.cache;
 
+   if (device->bc250_env.task_idx_force && _cache != device->meta_state.cache) {
+      for (uint32_t i = 0; i < pCreateInfo->stageCount; i++) {
+         if ((pCreateInfo->pStages[i].stage == VK_SHADER_STAGE_TASK_BIT_EXT ||
+              (pCreateInfo->pStages[i].stage == VK_SHADER_STAGE_MESH_BIT_EXT && device->bc250_env.task_idx_mesh_only)) &&
+             radv_bc250_task_idx_pipeline_create(device, pCreateInfo, pAllocator, pPipeline) == VK_SUCCESS) {
+            radv_pipeline_destroy(device, &pipeline->base, pAllocator);
+            return VK_SUCCESS;
+         }
+      }
+   }
+
    result = radv_graphics_pipeline_init(pipeline, device, cache, pCreateInfo);
    if (result != VK_SUCCESS) {
       radv_pipeline_destroy(device, &pipeline->base, pAllocator);
+      /* RADV_BC250_MESH_TASK_IDX: a Task + Mesh pipeline without a protected Mesh route runs as the
+       * Task index route instead of failing. */
+      if (result == VK_ERROR_FEATURE_NOT_PRESENT && device->bc250_env.task_idx && _cache != device->meta_state.cache)
+         return radv_bc250_task_idx_pipeline_create(device, pCreateInfo, pAllocator, pPipeline);
       return result;
    }
 
@@ -4403,6 +4417,15 @@ radv_graphics_pipeline_create(VkDevice _device, VkPipelineCache _cache, const Vk
       radv_bc250_idx_create(device, pipeline, pCreateInfo);
 
    radv_pipeline_report_pso_history(device, &pipeline->base);
+
+   /* RADV_BC250_ASYNC_COMPILE: start the optimized compile only now that creation is complete. */
+   if (pipeline->bc250_async) {
+      struct radv_bc250_async_job *job = pipeline->bc250_async;
+      util_queue_add_job(&device->bc250_async_queue, job, &job->fence, radv_bc250_async_execute, NULL, 0);
+      if (getenv("BC250_TRACE_COMPILE"))
+         fprintf(stderr, "BC250 ASYNC COMPILE: quick binaries bound, optimized queued (stages 0x%x)\n",
+                 job->stage_mask);
+   }
 
    *pPipeline = radv_pipeline_to_handle(&pipeline->base);
    radv_rmv_log_graphics_pipeline_create(device, &pipeline->base, pipeline->base.is_internal);
@@ -4430,7 +4453,8 @@ radv_destroy_graphics_pipeline(struct radv_device *device, struct radv_graphics_
       radv_DestroyPipeline(radv_device_to_handle(device), pipeline->bc250_task_pipeline, NULL);
    if (pipeline->bc250_idx_cs)
       radv_DestroyPipeline(radv_device_to_handle(device), pipeline->bc250_idx_cs, NULL);
-   if (pipeline->bc250_idx_gfx)
+   /* The Task index route's pipeline is its own index-route pipeline. */
+   if (pipeline->bc250_idx_gfx && pipeline->bc250_idx_gfx != radv_pipeline_to_handle(&pipeline->base))
       radv_DestroyPipeline(radv_device_to_handle(device), pipeline->bc250_idx_gfx, NULL);
    if (pipeline->bc250_idx_layout)
       radv_DestroyPipelineLayout(radv_device_to_handle(device), pipeline->bc250_idx_layout, NULL);

@@ -20,7 +20,10 @@ extern "C" {
 static inline bool
 bc250_idx_has_pp(const nir_shader *mesh)
 {
-   return mesh->info.per_primitive_outputs & (UINT64_C(0xffffffff) << VARYING_SLOT_VAR0);
+   /* Layer and Viewport only reach the index route through the Task index route, which stores them like generic
+    * primitive attributes (the vertex shader exports them from the provoking vertex). */
+   return mesh->info.per_primitive_outputs &
+          ((UINT64_C(0xffffffff) << VARYING_SLOT_VAR0) | VARYING_BIT_LAYER | VARYING_BIT_VIEWPORT);
 }
 
 static inline unsigned
@@ -46,12 +49,20 @@ struct bc250_idx_setup_args {
    (RADV_BC250_IDX_SETUP_BATCH_HEADER_BYTES + RADV_BC250_IDX_SETUP_BATCH_CALLS * sizeof(struct bc250_idx_setup_args))
 
 nir_shader *radv_bc250_idx_build_setup(const nir_shader_compiler_options *options, bool stored);
+nir_shader *radv_bc250_idx_build_setup_task(const nir_shader_compiler_options *options);
 nir_shader *radv_bc250_idx_build_setup_batch(const nir_shader_compiler_options *options);
 
 unsigned radv_bc250_idx_output_layout(nir_shader *mesh);
 bool radv_bc250_idx_prune_outputs(nir_shader *mesh, const nir_shader *fragment);
 nir_shader *radv_bc250_idx_build_cs(const nir_shader *mesh, bool indirect, unsigned provoking, unsigned output_bytes,
                                     nir_intrinsic_pass_cb lower_constants);
+/* Task index route: always indirect and stored; task payload reads use constants.compute_args. */
+/* Task index route, Mesh-only pipelines: WorkGroupID and NumWorkGroups read from the built-in Task stage's
+ * payload (bytes 0-11 and 16-27); sets the payload size. */
+#define RADV_BC250_IDX_MESH_ONLY_PAYLOAD 32
+void radv_bc250_idx_lower_mesh_only(nir_shader *mesh);
+nir_shader *radv_bc250_idx_build_task_cs(const nir_shader *mesh, unsigned provoking, unsigned output_bytes,
+                                         nir_intrinsic_pass_cb lower_constants, unsigned payload_stride);
 nir_shader *radv_bc250_idx_build_stored_vs(const nir_shader_compiler_options *options, const nir_shader *mesh,
                                            unsigned output_bytes);
 

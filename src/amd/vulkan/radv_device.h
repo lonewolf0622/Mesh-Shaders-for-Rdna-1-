@@ -165,6 +165,18 @@ struct radv_bc250_device_env {
    bool no_split_l2_inv;      /* RADV_BC250_PERF_NO_SPLIT_L2_INV */
    bool split_batch_trace;    /* RADV_BC250_SPLIT_BATCH_TRACE */
    bool merge_prep_l2_inv;    /* RADV_BC250_MESH_MERGE_PREP_L2_INV */
+   /* Index-route switches read once here instead of on every draw. */
+   bool task_idx;             /* RADV_BC250_MESH_TASK_IDX */
+   bool task_idx_force;       /* RADV_BC250_MESH_TASK_IDX=force (testing) */
+   bool task_idx_mesh_only;   /* RADV_BC250_MESH_TASK_IDX_MESH_ONLY: also Mesh-only pipelines */
+   unsigned task_idx_passes;  /* RADV_BC250_MESH_TASK_IDX_PASSES, 0 = per pipeline */
+   bool idx_trace;            /* BC250_IDX_TRACE */
+   bool idx_debug;            /* RADV_BC250_IDX_DEBUG */
+   bool idx_capture_batch;    /* BC250_IDX_CAPTURE_BATCH */
+   bool idx_setup_batch;      /* RADV_BC250_MESH_IDXPASS_SETUP_BATCH */
+   bool idx_batch;            /* RADV_BC250_MESH_IDXPASS_BATCH */
+   bool idx_batch_trim;       /* RADV_BC250_MESH_IDXPASS_BATCH_TRIM */
+   uint64_t idx_pool_bytes;   /* RADV_BC250_IDX_POOL_BYTES */
    bool native_task_direct;   /* BC250_NATIVE_TASK_DIRECT || RADV_BC250_NATIVE_TASK */
    bool native_task_indirect; /* BC250_NATIVE_TASK_INDIRECT || RADV_BC250_NATIVE_TASK */
    /* RADV_BC250_SCRATCH_REUSE=1: split indirect outputs and batch lists come
@@ -195,6 +207,8 @@ struct radv_device {
    struct vk_device vk;
    /* Shared reservation budget for persistent index-route storage. */
    uint32_t bc250_idx_storage_bytes;
+   /* Its limit and the spare list's (radv_bc250_device_env_init). */
+   uint32_t bc250_idx_storage_limit, bc250_idx_spare_limit;
    /* Index-route storage returned by reset or destroyed command buffers, reused by the next recording (counted in
     * the reservation budget while kept here). */
    simple_mtx_t bc250_idx_spare_mtx;

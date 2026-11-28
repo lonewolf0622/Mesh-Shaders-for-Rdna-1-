@@ -27,12 +27,17 @@ protected:
       return nir_build_deref_array(b, nir_build_deref_var(b, v), index);
    }
 
-   void program(bool primitive, bool ballot, bool shared, unsigned count)
+   void program(bool primitive, bool ballot, bool shared, unsigned count, bool payload = false)
    {
       nir_def *i = nir_load_local_invocation_index(b);
       nir_def *g = nir_channel(b, nir_load_workgroup_id(b), 0);
       nir_set_vertex_and_primitive_count(b, nir_imm_int(b, 64), nir_imm_int(b, count), nir_imm_int(b, 0));
       nir_def *value = nir_iadd(b, i, nir_imul_imm(b, g, 100));
+      if (payload) {
+         /* Task index route: the record's payload word 1 (the producer wrote it for this record). */
+         b->shader->info.task_payload_size = 16;
+         value = nir_iadd(b, value, nir_load_task_payload(b, 1, 32, nir_imm_int(b, 4), .base = 0, .align_mul = 4));
+      }
       if (ballot) {
          nir_def *votes = nir_ballot(b, 4, 32, nir_imm_true(b));
          value = nir_iadd(
@@ -67,9 +72,9 @@ protected:
    }
 
    void roundtrip(bool primitive, bool ballot, bool shared, unsigned count, unsigned provoking, bool indirect,
-                  bool prune = false, bool dead_primitive = false)
+                  bool prune = false, bool dead_primitive = false, bool payload = false)
    {
-      program(primitive, ballot, shared, count);
+      program(primitive, ballot, shared, count, payload);
       if (prune) {
          nir_def *lane = nir_load_local_invocation_index(b);
          for (unsigned i = 0; i < 2; i++) {
@@ -98,7 +103,9 @@ protected:
       const unsigned bytes = radv_bc250_idx_output_layout(b->shader);
       ASSERT_EQ(bytes, kept_primitive ? 1792u : 1536u);
       EXPECT_EQ(bc250_idx_has_pp(b->shader), kept_primitive);
-      nir_shader *cs = radv_bc250_idx_build_cs(b->shader, indirect, provoking, bytes, NULL);
+      nir_shader *cs = payload ? radv_bc250_idx_build_task_cs(b->shader, provoking, bytes, NULL, 16)
+                               : radv_bc250_idx_build_cs(b->shader, indirect, provoking, bytes, NULL);
+      EXPECT_EQ(cs->info.task_payload_size, 0u);
       nir_shader *vs = radv_bc250_idx_build_stored_vs(b->shader->options, b->shader, bytes);
       nir_foreach_shader_out_variable (v, vs)
          v->data.driver_location = v->data.location;
@@ -106,7 +113,10 @@ protected:
       nir_remove_dead_derefs(vs);
       nir_validate_shader(cs, "producer oracle");
       nir_validate_shader(vs, "fetch oracle");
-      constexpr uint64_t ibva = 0x100000, outva = 0x200000, dimsva = 0x300000, drawsva = 0x400000, tabva = 0x500000;
+      constexpr uint64_t ibva = 0x100000, outva = 0x200000, dimsva = 0x300000, drawsva = 0x400000, tabva = 0x500000,
+                         payloadva = 0x600000;
+      /* Two 16-byte payload records; the draw's workgroups belong to record 1 (word 1 = 700). */
+      std::vector<uint32_t> payloads = {1, 2, 3, 4, 500, 700, 900, 1100};
       constexpr unsigned groups = 3;
       const unsigned first = indirect ? 101 : 0;
       std::vector<uint8_t> ib(first * 4 + groups * (64 * 12 + bytes), 0xa5), data(groups * bytes, 0xa5);
@@ -118,11 +128,12 @@ protected:
                            {outva, data.size(), data.data()},
                            {dimsva, dims.size() * 4, (uint8_t *)dims.data()},
                            {drawsva, draws.size() * 4, (uint8_t *)draws.data()},
-                           {tabva, table.size() * 4, (uint8_t *)table.data()}};
+                           {tabva, table.size() * 4, (uint8_t *)table.data()},
+                           {payloadva, payloads.size() * 4, (uint8_t *)payloads.data()}};
       fetch.mappings = producer.mappings;
       producer.shared_memory.resize(cs->info.shared_size, 0);
       uint64_t constants[9] = {indirect ? tabva : 0,   ibva, 64 * 12, 0, indirect ? dimsva : outva,
-                               indirect ? drawsva : 0, 0,    0,       0};
+                               indirect ? drawsva : 0, payload ? payloadva : 0, 0, 0};
       producer.push_constants.assign((uint8_t *)constants, (uint8_t *)(constants + 9));
       fetch.push_constants = producer.push_constants;
       fetch.draw_id = indirect ? 1 : 0;
@@ -142,7 +153,7 @@ protected:
                EXPECT_EQ(k, g * (kept_primitive ? 64 * 65 : 64) + v + (kept_primitive && c == provoking ? (p + 1) * 64 : 0));
                fetch.vertex_id = k;
                fetch.run(vs, 0, 0);
-               const unsigned expected = v + g * 100 + (ballot ? 64 : 0);
+               const unsigned expected = v + g * 100 + (ballot ? 64 : 0) + (payload ? 700 : 0);
                EXPECT_EQ(fetch.outputs[VARYING_SLOT_POS * 4], expected);
                EXPECT_EQ(fetch.outputs[VARYING_SLOT_POS * 4 + 1], v);
                EXPECT_EQ(fetch.outputs[VARYING_SLOT_POS * 4 + 2], g);
@@ -191,6 +202,14 @@ TEST_F(radv_bc250_idx_test, indirect_ballot_outputs)
 TEST_F(radv_bc250_idx_test, indirect_unused_primitives)
 {
    roundtrip(true, false, false, 48, 2, true);
+}
+TEST_F(radv_bc250_idx_test, task_payload_outputs)
+{
+   roundtrip(true, true, false, 64, 0, true, false, false, true);
+}
+TEST_F(radv_bc250_idx_test, task_payload_unused_primitives)
+{
+   roundtrip(true, false, true, 48, 2, true, false, false, true);
 }
 
 TEST_F(radv_bc250_idx_test, pruned_direct_shared_outputs)
@@ -435,6 +454,97 @@ idx_setup_check(const nir_shader_compiler_options *options, bool stored, unsigne
    ralloc_free(setup);
 }
 
+/* RADV_BC250_MESH_TASK_IDX pass chaining: pass p consumes pass p - 1's overflow records (its mesh array, with
+ * the records that fitted zeroed) and its fallback count (table + 20), with the pool restarted at zero. Every
+ * record is drawn by exactly one pass, in order, and the chain ends with a zero count. */
+static unsigned
+idx_task_chain_check(const nir_shader_compiler_options *options, unsigned actual_count, unsigned capacity,
+                     unsigned max_passes)
+{
+   const unsigned nmax = 65, P = 64, V = 64 * 65, output_bytes = 1792;
+   nir_shader *setup = radv_bc250_idx_build_setup_task(options);
+   nir_opt_dce(setup);
+   nir_remove_dead_derefs(setup);
+   constexpr uint64_t records_va = 0x100000, count_va = 0x200000, pool_va = 0x700000;
+   constexpr uint64_t table_va[2] = {0x300000, 0x800000}, dims_va[2] = {0x400000, 0x900000};
+   constexpr uint64_t draws_va[2] = {0x500000, 0xa00000}, mesh_va[2] = {0x600000, 0xb00000};
+   std::vector<uint32_t> records(nmax * 3), pool(64, 0);
+   std::vector<uint32_t> table[2], dims[2], draws[2], mesh[2];
+   for (unsigned t = 0; t < 2; t++) {
+      table[t].assign(8 + nmax + 1, 0xa5a5a5a5);
+      dims[t].assign(nmax * 3, 0xa5a5a5a5);
+      draws[t].assign(nmax * 5, 0xa5a5a5a5);
+      mesh[t].assign(nmax * 3, 0xa5a5a5a5);
+   }
+   pool[0] = 12345; /* stale use from earlier draws: every pass restarts */
+   for (unsigned i = 0; i < nmax; i++) {
+      records[i * 3] = i % 7 ? i % 3 + 1 : 0;
+      records[i * 3 + 1] = records[i * 3 + 2] = 1;
+   }
+   std::vector<unsigned> drawn_by(nmax, ~0u);
+   unsigned passes = 0;
+   uint64_t in_records = records_va, in_count = count_va;
+   for (; passes < max_passes; passes++) {
+      const unsigned t = passes & 1, prev = t ^ 1;
+      std::vector<uint32_t> in_mesh = passes ? mesh[prev] : records;
+      const uint32_t in_n = passes ? table[prev][5] : actual_count;
+      if (passes && !in_n)
+         break;
+      bc250_idx_setup_args args = {in_records, in_count, table_va[t], dims_va[t], draws_va[t], mesh_va[t], pool_va,
+                                   12,         nmax,     capacity,    P,          1,          V,          output_bytes};
+      idx_run_setup(setup, &args, sizeof(args),
+                    {{in_records, in_mesh.size() * 4, (uint8_t *)in_mesh.data()},
+                     {in_count, 4, (uint8_t *)&in_n},
+                     {table_va[t], table[t].size() * 4, (uint8_t *)table[t].data()},
+                     {dims_va[t], dims[t].size() * 4, (uint8_t *)dims[t].data()},
+                     {draws_va[t], draws[t].size() * 4, (uint8_t *)draws[t].data()},
+                     {mesh_va[t], mesh[t].size() * 4, (uint8_t *)mesh[t].data()},
+                     {pool_va, pool.size() * 4, (uint8_t *)pool.data()}});
+      /* The next pass's COND_EXEC predicate: 0/1, set exactly when records overflowed. */
+      EXPECT_EQ(table[t][6], table[t][5] ? 1u : 0u);
+      uint64_t used = 0;
+      /* The indexed draw reads table[0] entries; later entries keep stale contents. */
+      for (unsigned i = 0; i < table[t][0]; i++) {
+         if (!draws[t][i * 5 + 1])
+            continue;
+         EXPECT_EQ(drawn_by[i], ~0u) << "record " << i << " drawn twice";
+         EXPECT_EQ(draws[t][i * 5 + 2], used) << "pass " << passes << " restarts the pool";
+         EXPECT_EQ(dims[t][i * 3], records[i * 3]);
+         drawn_by[i] = passes;
+         used += uint64_t(records[i * 3]) * (P * 12 + output_bytes) / 4;
+      }
+      in_records = mesh_va[t];
+      in_count = table_va[t] + 20;
+   }
+   unsigned last = 0;
+   for (unsigned i = 0; i < std::min(nmax, actual_count); i++) {
+      if (!records[i * 3])
+         continue;
+      EXPECT_NE(drawn_by[i], ~0u) << "record " << i << " never drawn";
+      EXPECT_GE(drawn_by[i], last) << "record " << i << " out of order";
+      last = drawn_by[i];
+   }
+   for (unsigned i = actual_count; i < nmax; i++)
+      EXPECT_EQ(drawn_by[i], ~0u);
+   ralloc_free(setup);
+   return passes;
+}
+
+TEST_F(radv_bc250_idx_test, task_chain_covers_overflow)
+{
+   /* 20000 words hold 31 groups of 640 words; the 65 records need 111 groups. */
+   EXPECT_EQ(idx_task_chain_check(b->shader->options, 65, 20000, 16), 4u);
+}
+TEST_F(radv_bc250_idx_test, task_chain_single_pass)
+{
+   EXPECT_EQ(idx_task_chain_check(b->shader->options, 65, 1u << 22, 16), 1u);
+}
+TEST_F(radv_bc250_idx_test, task_chain_partial_count)
+{
+   /* 5 groups per pass; in order, groups 0 2 3 | 1 2 | 3 1 0 | 3 1 | 2 3 | 1 2 0 1 | 2 3 | 1 2. */
+   EXPECT_EQ(idx_task_chain_check(b->shader->options, 20, 3200, 16), 8u);
+}
+
 TEST_F(radv_bc250_idx_test, setup_exact_capacity)
 {
    idx_setup_check(b->shader->options, true, 3, 3200, 0, true, false);
@@ -570,4 +680,161 @@ TEST_F(radv_bc250_idx_test, fetch_preserves_clip_cull_lengths)
    EXPECT_EQ(vs->info.clip_distance_array_size, 3u);
    EXPECT_EQ(vs->info.cull_distance_array_size, 2u);
    ralloc_free(vs);
+}
+
+/* Task index route features the ordinary index route refuses: interpreted index pass and fetch shader.
+ * Invocations run one after another (shared atomics are sequential), so every check below only depends on
+ * values an invocation wrote itself or on that sequential order. */
+enum task_feature { TASK_COMPACT, TASK_CULL, TASK_READ_BACK, TASK_NUM_WORKGROUPS, TASK_MESH_ONLY };
+
+static void
+task_feature_roundtrip(nir_builder *b, task_feature feature)
+{
+   const unsigned V = 64, P = 64, groups = 3;
+   b->shader->info.task_payload_size = 16;
+   nir_def *i = nir_load_local_invocation_index(b);
+   nir_def *g = nir_channel(b, nir_load_workgroup_id(b), 0);
+   nir_set_vertex_and_primitive_count(b, nir_imm_int(b, V), nir_imm_int(b, P), nir_imm_int(b, 0));
+   auto output = [&](const glsl_type *type, unsigned location, bool primitive, unsigned length) {
+      nir_variable *v = nir_variable_create(b->shader, nir_var_shader_out, glsl_array_type(type, length, 0), "out");
+      v->data.location = location;
+      v->data.per_primitive = primitive;
+      return v;
+   };
+   auto at = [&](nir_variable *v, nir_def *index) { return nir_build_deref_array(b, nir_build_deref_var(b, v), index); };
+   nir_variable *pos = output(glsl_uvec_type(4), VARYING_SLOT_POS, false, V);
+   nir_store_deref(b, at(pos, i), nir_vec4(b, nir_iadd(b, i, nir_imul_imm(b, g, 100)), i, g, nir_imm_int(b, 99)), 15);
+   nir_variable *var0 = output(glsl_uint_type(), VARYING_SLOT_VAR0, false, V);
+   nir_variable *pp = nullptr, *cull = nullptr;
+   nir_def *slot = i;
+   switch (feature) {
+   case TASK_COMPACT: {
+      /* Slots from a shared counter, reversed: not owned by the writing invocation. */
+      nir_variable *counter = nir_variable_create(b->shader, nir_var_mem_shared, glsl_uint_type(), "counter");
+      nir_def *ticket = nir_deref_atomic(b, 32, &nir_build_deref_var(b, counter)->def, nir_imm_int(b, 1),
+                                         .atomic_op = nir_atomic_op_iadd);
+      slot = nir_isub(b, nir_imm_int(b, P - 1), nir_umin_imm(b, ticket, P - 1));
+      pp = output(glsl_uint_type(), VARYING_SLOT_VAR0 + 2, true, P);
+      nir_store_deref(b, at(pp, slot), nir_iadd(b, nir_imul_imm(b, i, 11), g), 1);
+      nir_store_deref(b, at(var0, i), nir_imm_int(b, 7), 1);
+      break;
+   }
+   case TASK_CULL:
+      /* The route stages CullPrimitive in shared memory (radv_bc250_idx_create). */
+      cull = nir_variable_create(b->shader, nir_var_mem_shared, glsl_array_type(glsl_bool_type(), P, 0), "cull");
+      cull->data.location = VARYING_SLOT_CULL_PRIMITIVE;
+      nir_store_deref(b, at(cull, i), nir_ine_imm(b, nir_iand_imm(b, i, 1), 0), 1);
+      nir_store_deref(b, at(var0, i), nir_imm_int(b, 7), 1);
+      break;
+   case TASK_READ_BACK:
+      nir_store_deref(b, at(var0, i), nir_iadd_imm(b, nir_channel(b, nir_load_deref(b, at(pos, i)), 0), 5), 1);
+      break;
+   case TASK_NUM_WORKGROUPS:
+   case TASK_MESH_ONLY:
+      nir_store_deref(b, at(var0, i), nir_channel(b, nir_load_num_workgroups(b), 0), 1);
+      break;
+   }
+   nir_variable *idx = output(glsl_uvec_type(3), VARYING_SLOT_PRIMITIVE_INDICES, true, P);
+   nir_store_deref(b, at(idx, slot),
+                   nir_vec3(b, i, nir_iand_imm(b, nir_iadd_imm(b, i, 1), 63), nir_iand_imm(b, nir_iadd_imm(b, i, 2), 63)), 7);
+   nir_shader_gather_info(b->shader, b->impl);
+
+   /* Mesh-only: WorkGroupID and NumWorkGroups come from the built-in Task stage's payload. */
+   const unsigned payload_stride = feature == TASK_MESH_ONLY ? RADV_BC250_IDX_MESH_ONLY_PAYLOAD : 16;
+   if (feature == TASK_MESH_ONLY) {
+      radv_bc250_idx_lower_mesh_only(b->shader);
+      nir_shader_gather_info(b->shader, b->impl);
+      EXPECT_FALSE(BITSET_TEST(b->shader->info.system_values_read, SYSTEM_VALUE_WORKGROUP_ID));
+      EXPECT_FALSE(BITSET_TEST(b->shader->info.system_values_read, SYSTEM_VALUE_NUM_WORKGROUPS));
+   }
+   const bool has_pp = pp != nullptr;
+   const unsigned bytes = radv_bc250_idx_output_layout(b->shader);
+   ASSERT_NE(bytes, 0u);
+   nir_shader *cs = radv_bc250_idx_build_task_cs(b->shader, 0, bytes, NULL, payload_stride);
+   nir_shader *vs = radv_bc250_idx_build_stored_vs(b->shader->options, b->shader, bytes);
+   nir_foreach_shader_out_variable (v, vs)
+      v->data.driver_location = v->data.location;
+   nir_lower_io(vs, nir_var_shader_out, glsl_count_attribute_slots, (nir_lower_io_options)0);
+   nir_remove_dead_derefs(vs);
+   nir_validate_shader(cs, "task feature producer");
+   nir_validate_shader(vs, "task feature fetch");
+   constexpr uint64_t ibva = 0x100000, dimsva = 0x300000, drawsva = 0x400000, tabva = 0x500000, payloadva = 0x600000;
+   const unsigned first = 101, vstride = has_pp ? V * (P + 1) : V;
+   std::vector<uint8_t> ib(first * 4 + groups * (P * 12 + bytes), 0xa5);
+   std::vector<uint32_t> dims = {0, 0, 0, groups, 1, 1}, draws = {0, 0, 0, 0, 0, groups * P * 3, 1, first, 0, groups};
+   std::vector<uint32_t> table = {2, groups, groups, 1, 1, 0, 0, 0, 0, 0, groups};
+   std::vector<uint32_t> payloads(2 * payload_stride / 4, 0);
+   /* Mesh-only: the draw's workgroups belong to record 1 (dims); its payload holds the application's WorkGroupID
+    * (1234) and NumWorkGroups (77) as the built-in Task stage stores them. Record 0 holds decoys. */
+   if (feature == TASK_MESH_ONLY) {
+      payloads[0] = 555;
+      payloads[4] = 666;
+      payloads[payload_stride / 4] = 1234;
+      payloads[payload_stride / 4 + 4] = 77;
+   }
+   bc250_dgc_nir_interpreter producer(cs), fetch(vs);
+   producer.mappings = {{ibva, ib.size(), ib.data()},
+                        {dimsva, dims.size() * 4, (uint8_t *)dims.data()},
+                        {drawsva, draws.size() * 4, (uint8_t *)draws.data()},
+                        {tabva, table.size() * 4, (uint8_t *)table.data()},
+                        {payloadva, payloads.size() * 4, (uint8_t *)payloads.data()}};
+   fetch.mappings = producer.mappings;
+   uint64_t constants[9] = {tabva, ibva, 64 * 12, 0, dimsva, drawsva, payloadva, 0, 0};
+   producer.push_constants.assign((uint8_t *)constants, (uint8_t *)(constants + 9));
+   fetch.push_constants = producer.push_constants;
+   fetch.draw_id = 1;
+   producer.num_workgroups = groups;
+   for (unsigned grp = 0; grp < groups; grp++) {
+      producer.shared_memory.assign(cs->info.shared_size, 0);
+      for (unsigned lane = 0; lane < 64; lane++)
+         producer.run(cs, grp, lane);
+      for (unsigned s = 0; s < P; s++) {
+         /* Which invocation wrote slot s. */
+         const unsigned writer = feature == TASK_COMPACT ? P - 1 - s : s;
+         for (unsigned c = 0; c < 3; c++) {
+            uint32_t k;
+            memcpy(&k, ib.data() + (first + grp * P * 3 + s * 3 + c) * 4, 4);
+            if (feature == TASK_CULL && (s & 1)) {
+               EXPECT_EQ(k, grp * vstride) << "culled primitive " << s << " not degenerate";
+               continue;
+            }
+            const unsigned v = (writer + c) % 64;
+            EXPECT_EQ(k, grp * vstride + v + (has_pp && c == 0 ? (s + 1) * 64 : 0));
+            fetch.vertex_id = k;
+            fetch.run(vs, 0, 0);
+            const unsigned app_group = feature == TASK_MESH_ONLY ? 1234 : grp;
+            EXPECT_EQ(fetch.outputs[VARYING_SLOT_POS * 4], v + app_group * 100);
+            const unsigned expected0 = feature == TASK_READ_BACK ? v + grp * 100 + 5 :
+                                       feature == TASK_NUM_WORKGROUPS ? groups :
+                                       feature == TASK_MESH_ONLY ? 77 : 7;
+            EXPECT_EQ(fetch.outputs[VARYING_SLOT_VAR0 * 4], expected0);
+            if (has_pp && c == 0) {
+               EXPECT_EQ(fetch.outputs[(VARYING_SLOT_VAR0 + 2) * 4], writer * 11 + grp);
+            }
+         }
+      }
+   }
+   ralloc_free(vs);
+   ralloc_free(cs);
+}
+
+TEST_F(radv_bc250_idx_test, task_compacted_slots)
+{
+   task_feature_roundtrip(b, TASK_COMPACT);
+}
+TEST_F(radv_bc250_idx_test, task_cull_primitive)
+{
+   task_feature_roundtrip(b, TASK_CULL);
+}
+TEST_F(radv_bc250_idx_test, task_output_read_back)
+{
+   task_feature_roundtrip(b, TASK_READ_BACK);
+}
+TEST_F(radv_bc250_idx_test, task_num_workgroups)
+{
+   task_feature_roundtrip(b, TASK_NUM_WORKGROUPS);
+}
+TEST_F(radv_bc250_idx_test, task_mesh_only_payload_ids)
+{
+   task_feature_roundtrip(b, TASK_MESH_ONLY);
 }
